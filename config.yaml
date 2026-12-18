@@ -1,0 +1,52 @@
+# Configuration for "The Thing"
+# Changes to this file are hot-reloaded by the daemon.
+
+server:
+  host: "127.0.0.1"
+  port: 27190
+  adb_auto_reverse: true
+  adb_auto_launch: true
+  poll_interval_sec: 1.0
+
+character:
+  name: "The Thing"
+  # Default visual presets (can also be overridden on the phone UI)
+  palette: "cyber_mint"   # cyber_mint | mochi_cream | retro_amber | lavender | midnight
+  accessory: "none"       # none | beanie | glasses |sprout | crown
+
+antigravity:
+  # Directories to watch for active sessions & transcripts
+  watch_dirs:
+    - "~/.gemini/antigravity-cli"
+    - "~/.gemini/antigravity"
+  # Seconds since last transcript write to consider agent "working"
+  active_window_sec: 8.0
+  # Seconds after a pending tool call / ask_question with no result to flag "approval_needed"
+  approval_stall_sec: 6.0
+
+notifications:
+  # App names (case-insensitive substring match) treated as high-priority work pings
+  priority_apps:
+    - "teams"
+    - "microsoft teams"
+    - "slack"
+    - "google chrome"
+    - "thunderbird"
+  # Keywords in summary/body that boost a Chrome notification as a Teams/meeting ping
+  teams_keywords:
+    - "teams"
+    - "mentioned you"
+    - "sent a message"
+    - "meeting"
+    - "call"
+  # How long a notification bubble stays visible on the phone (seconds)
+  bubble_ttl_sec: 10.0
+
+media:
+  # Also detect non-MPRIS browser audio streams via pactl/wpctl
+  detect_raw_audio: true
+
+system:
+  # Consider laptop "idle/away" if screen is locked
+  detect_screen_lock: true
+  high_cpu_threshold: 80.0

@@ -1,0 +1,4 @@
+websockets>=13.0
+PyYAML>=6.0
+dbus-next>=0.2.3
+psutil>=6.0.0
