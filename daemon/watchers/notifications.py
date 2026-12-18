@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import asyncio
-import re
+import logging
 import time
 from dataclasses import dataclass
 from typing import List, Optional
+
+from dbus_next.aio import MessageBus
+from dbus_next.constants import BusType, MessageType
+
+from daemon.events import CollectorHealth, EventBus, NormalizedEvent
+
+log = logging.getLogger("the_thing.notifications")
 
 
 @dataclass
@@ -16,31 +23,34 @@ class NotificationEvent:
     timestamp: float
 
 
-_STRING_RE = re.compile(r'^\s*string\s+"(.*)"\s*$')
-
-
 class NotificationWatcher:
-    """Listens to org.freedesktop.Notifications via dbus-monitor."""
+    """Listens to org.freedesktop.Notifications natively via D-Bus BecomeMonitor (zero subprocesses)."""
 
-    def __init__(self) -> None:
+    def __init__(self, bus: Optional[EventBus] = None, health: Optional[CollectorHealth] = None) -> None:
+        self.event_bus = bus
+        self.health = health
         self.latest: Optional[NotificationEvent] = None
         self._task: Optional[asyncio.Task[None]] = None
-        self._proc: Optional[asyncio.subprocess.Process] = None
-        self.priority_apps: List[str] = ["teams", "microsoft teams", "slack", "google chrome"]
+        self._dbus: Optional[MessageBus] = None
+        self.priority_apps: List[str] = ["teams", "microsoft teams", "slack", "google chrome", "thunderbird"]
         self.teams_keywords: List[str] = ["teams", "mentioned you", "sent a message", "meeting", "call"]
+        self.include_body: bool = True
 
     def start(self) -> None:
         if self._task is None:
             self._task = asyncio.create_task(self._listen_loop())
 
     async def stop(self) -> None:
-        if self._proc and self._proc.returncode is None:
-            self._proc.terminate()
         if self._task:
             self._task.cancel()
             try:
                 await self._task
             except asyncio.CancelledError:
+                pass
+        if self._dbus is not None:
+            try:
+                self._dbus.disconnect()
+            except Exception:
                 pass
 
     def get_active(self, ttl_sec: float = 10.0) -> Optional[NotificationEvent]:
@@ -55,52 +65,39 @@ class NotificationWatcher:
         self.latest = None
 
     async def _listen_loop(self) -> None:
+        backoff = 2.0
         while True:
             try:
-                self._proc = await asyncio.create_subprocess_exec(
-                    "dbus-monitor",
-                    "--session",
-                    "interface='org.freedesktop.Notifications',member='Notify'",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                assert self._proc.stdout is not None
-                collecting = False
-                strings: List[str] = []
+                self._dbus = await MessageBus(bus_type=BusType.SESSION).connect()
+                intro = await self._dbus.introspect("org.freedesktop.DBus", "/org/freedesktop/DBus")
+                obj = self._dbus.get_proxy_object("org.freedesktop.DBus", "/org/freedesktop/DBus", intro)
+                mon = obj.get_interface("org.freedesktop.DBus.Monitoring")
+                await mon.call_become_monitor(["interface='org.freedesktop.Notifications',member='Notify'"], 0)
 
-                while True:
-                    raw = await self._proc.stdout.readline()
-                    if not raw:
-                        break
-                    line = raw.decode("utf-8", errors="replace").rstrip("\n")
+                def _on_message(msg) -> bool:
+                    if (
+                        msg.message_type == MessageType.METHOD_CALL
+                        and msg.member == "Notify"
+                        and len(msg.body) >= 5
+                    ):
+                        app_name = str(msg.body[0] or "")
+                        summary = str(msg.body[3] or "")
+                        body = str(msg.body[4] or "")
+                        self._handle_notify(app_name, summary, body)
+                    return False
 
-                    if "member=Notify" in line:
-                        collecting = True
-                        strings = []
-                        continue
-
-                    if not collecting:
-                        continue
-
-                    m = _STRING_RE.match(line)
-                    if m:
-                        strings.append(m.group(1))
-                        # Notify args: app_name(0), replaces_id(uint), app_icon(1), summary(2), body(3)
-                        if len(strings) >= 4:
-                            app_name = strings[0]
-                            summary = strings[2]
-                            body = strings[3]
-                            self._handle_notify(app_name, summary, body)
-                            collecting = False
-                    elif line.startswith("method call") or line.startswith("signal"):
-                        collecting = False
-
-                await self._proc.wait()
+                self._dbus.add_message_handler(_on_message)
+                if self.health:
+                    self.health.record_ok(0.1, "BecomeMonitor active")
+                backoff = 2.0
+                await self._dbus.wait_for_disconnect()
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
-            await asyncio.sleep(3.0)
+            except Exception as exc:
+                if self.health:
+                    self.health.record_error(str(exc))
+                await asyncio.sleep(backoff)
+                backoff = min(60.0, backoff * 2.0)
 
     def _handle_notify(self, app_name: str, summary: str, body: str) -> None:
         haystack = f"{app_name} {summary} {body}".lower()
@@ -113,10 +110,25 @@ class NotificationWatcher:
         if not (is_priority_app or is_teams):
             return
 
-        self.latest = NotificationEvent(
+        safe_body = body[:200] if self.include_body else ""
+        ev = NotificationEvent(
             app="Teams" if is_teams else (app_name or "Notification"),
             summary=summary[:120],
-            body=body[:200],
+            body=safe_body,
             is_teams=is_teams,
             timestamp=time.time(),
         )
+        self.latest = ev
+        if self.health:
+            self.health.event_count += 1
+            self.health.record_ok(0.1, f"last={ev.app}")
+        if self.event_bus:
+            self.event_bus.emit(
+                NormalizedEvent(
+                    "notif.received",
+                    "notifications",
+                    {"app": ev.app, "summary": ev.summary, "is_teams": is_teams},
+                    priority=80 if is_teams else 68,
+                    ttl_sec=6.0,
+                )
+            )

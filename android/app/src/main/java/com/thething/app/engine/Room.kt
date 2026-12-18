@@ -24,6 +24,12 @@ class RoomEnv {
     var weather = "clear"
     var accent = c(0xFF38BDF8)
     var thingBody = c(0xFF4BE8B0)
+    var deskClutter = 0
+    var chargingLed = false
+    var batteryLow = false
+    var routerOk = true
+    var heatShimmer = false
+    var confetti = false
 }
 
 /**
@@ -454,6 +460,45 @@ class Room(val w: Int, val h: Int) {
         drawScreen(f, t, env)
         drawPhone(f, t, env)
         if (env.mugOnDesk) drawMug(f)
+        drawTelemetryEffects(f, t, env)
+    }
+
+    private fun drawTelemetryEffects(f: PixelBuffer, t: Float, env: RoomEnv) {
+        // Charging / Battery LED near phone stand
+        if (env.batteryLow) {
+            val blink = ((t * 3f).toInt() % 2) == 0
+            f.set(phScrX + 1, phScrY + phScrH + 1, if (blink) c(0xFFEF4444) else c(0xFF7F1D1D))
+        } else if (env.chargingLed) {
+            f.set(phScrX + 1, phScrY + phScrH + 1, c(0xFF4ADE80))
+        }
+
+        // Desk paper clutter when RAM pressure or git dirty
+        if (env.deskClutter >= 1) {
+            f.rect(74, 57, 5, 1, c(0xFFE2E8F0))
+            if (env.deskClutter >= 2) {
+                f.rect(76, 56, 4, 1, c(0xFFCBD5E1))
+                f.rect(81, 57, 3, 1, c(0xFFFDE68A))
+            }
+        }
+
+        // Subtle heat shimmer pixels above laptop when thermal warning active
+        if (env.heatShimmer) {
+            for (i in 0..3) {
+                val hx = scrX + 3 + i * 4 + (sin(t * 5f + i) * 1.2f).roundToInt()
+                val hy = scrY - 2 - ((t * 6f + i * 2f) % 5f).toInt()
+                f.blend(hx, hy, c(0xFFFB923C), 0.55f)
+            }
+        }
+
+        // Confetti burst on build/test pass or agent completion
+        if (env.confetti) {
+            val cols = intArrayOf(c(0xFF4ADE80), c(0xFF38BDF8), c(0xFFFACC15), c(0xFFF472B6))
+            for (i in 0..11) {
+                val cx = 24 + ((i * 15 + (sin(t * 2.5f + i) * 4f).toInt() + 100) % 140)
+                val cy = 14 + ((i * 9 + (t * 24f).toInt()) % 56)
+                f.set(cx, cy, cols[i % cols.size])
+            }
+        }
     }
 
     private fun drawSky(f: PixelBuffer, t: Float, env: RoomEnv, theme: String) {

@@ -11,7 +11,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "host": "127.0.0.1",
         "port": 27190,
         "adb_auto_reverse": True,
+        "adb_auto_launch": True,
         "poll_interval_sec": 1.0,
+        "heartbeat_sec": 15.0,
     },
     "character": {
         "name": "The Thing",
@@ -19,6 +21,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "accessory": "none",
     },
     "antigravity": {
+        "enabled": True,
         "watch_dirs": [
             "~/.gemini/antigravity-cli",
             "~/.gemini/antigravity",
@@ -27,16 +30,52 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "approval_stall_sec": 6.0,
     },
     "notifications": {
+        "enabled": True,
         "priority_apps": ["teams", "microsoft teams", "slack", "google chrome", "thunderbird"],
         "teams_keywords": ["teams", "mentioned you", "sent a message", "meeting", "call"],
         "bubble_ttl_sec": 10.0,
+        "include_body": True,
     },
     "media": {
+        "enabled": True,
         "detect_raw_audio": True,
     },
     "system": {
+        "enabled": True,
         "detect_screen_lock": True,
         "high_cpu_threshold": 80.0,
+        "high_temp_threshold": 80.0,
+        "psi_interval_sec": 2.0,
+        "thermal_interval_sec": 3.0,
+        "battery_interval_sec": 15.0,
+    },
+    "connectivity": {
+        "enabled": True,
+        "expose_ssid": True,
+        "ping_host": "1.1.1.1",
+        "ping_port": 443,
+        "ping_interval_sec": 15.0,
+    },
+    "hardware": {
+        "enabled": True,
+    },
+    "gnome": {
+        "enabled": True,
+        "idle_timeout_ms": 120000,
+    },
+    "developer": {
+        "enabled": True,
+        "watched_repos": [
+            "/home/surajwork/Coding/misc/the-thing",
+        ],
+        "git_reconcile_sec": 15.0,
+    },
+    "filesystem": {
+        "enabled": True,
+        "watch_dirs": [
+            "~/Downloads",
+        ],
+        "poll_sec": 2.5,
     },
 }
 
@@ -84,7 +123,11 @@ class ConfigStore:
 
     @property
     def poll_interval(self) -> float:
-        return max(0.3, float(self.data["server"]["poll_interval_sec"]))
+        return max(0.5, float(self.data["server"]["poll_interval_sec"]))
+
+    @property
+    def heartbeat_sec(self) -> float:
+        return max(5.0, float(self.data["server"].get("heartbeat_sec", 15.0)))
 
     @property
     def adb_auto_reverse(self) -> bool:
@@ -93,3 +136,11 @@ class ConfigStore:
     @property
     def antigravity_dirs(self) -> List[Path]:
         return [Path(p).expanduser() for p in self.data["antigravity"]["watch_dirs"]]
+
+    @property
+    def watched_repos(self) -> List[Path]:
+        return [Path(p).expanduser() for p in self.data.get("developer", {}).get("watched_repos", [])]
+
+    @property
+    def fs_watch_dirs(self) -> List[Path]:
+        return [Path(p).expanduser() for p in self.data.get("filesystem", {}).get("watch_dirs", [])]

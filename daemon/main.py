@@ -1,22 +1,33 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
 import signal
+import time
 from pathlib import Path
-from typing import Set
+from typing import Any, Dict, Optional, Set
 
 import websockets
 from websockets.asyncio.server import ServerConnection
 
 from daemon.adb_bridge import AdbBridge
 from daemon.config import ConfigStore
-from daemon.state_engine import build_state_payload
-from daemon.watchers.antigravity import inspect_antigravity
-from daemon.watchers.media import MediaWatcher
+from daemon.events import CapabilityRegistry, EventBus, NormalizedEvent
+from daemon.state_engine import LayeredStateResolver
+from daemon.telemetry import TelemetrySnapshot
+from daemon.watchers.antigravity import AntigravityStatus, inspect_antigravity
+from daemon.watchers.audio import AudioWatcher
+from daemon.watchers.connectivity import ConnectivityWatcher
+from daemon.watchers.dev_hooks import DevHooksWatcher
+from daemon.watchers.filesystem import FilesystemWatcher
+from daemon.watchers.gnome import GnomeWatcher
+from daemon.watchers.hardware import HardwareWatcher
+from daemon.watchers.media import MediaStatus, MediaWatcher
 from daemon.watchers.notifications import NotificationWatcher
-from daemon.watchers.system import poll_system
+from daemon.watchers.power import PowerAndSessionWatcher
+from daemon.watchers.system_telemetry import SystemTelemetryCollector
 from daemon.watchers.weather import WeatherWatcher
 
 logging.basicConfig(
@@ -30,19 +41,74 @@ class TheThingDaemon:
     def __init__(self, config_path: Path) -> None:
         self.cfg = ConfigStore(config_path)
         self.cfg.reload_if_changed()
+
+        self.bus = EventBus(maxlen=128)
+        self.caps = CapabilityRegistry()
+        self.resolver = LayeredStateResolver()
+        self.snap = TelemetrySnapshot()
+
         auto_launch = bool(self.cfg.data["server"].get("adb_auto_launch", True))
-        self.adb = AdbBridge(self.cfg.port, auto_launch=auto_launch)
-        self.media = MediaWatcher()
-        self.notifs = NotificationWatcher()
+        self.adb = AdbBridge(self.cfg.port, auto_launch=auto_launch, bus=self.bus)
+
+        self.sys_tel = SystemTelemetryCollector(self.bus, self.caps.register_collector("system_telemetry"))
+        self.power = PowerAndSessionWatcher(self.bus, self.caps.register_collector("power_logind"))
+        self.connectivity = ConnectivityWatcher(
+            self.bus,
+            self.caps.register_collector("connectivity"),
+            expose_ssid=bool(self.cfg.data.get("connectivity", {}).get("expose_ssid", True)),
+            ping_host=str(self.cfg.data.get("connectivity", {}).get("ping_host", "1.1.1.1")),
+            ping_port=int(self.cfg.data.get("connectivity", {}).get("ping_port", 443)),
+            ping_interval_sec=float(self.cfg.data.get("connectivity", {}).get("ping_interval_sec", 15.0)),
+        )
+        self.hardware = HardwareWatcher(
+            self.bus,
+            self.caps.register_collector("hardware_udev_bluez"),
+            on_usb_change=self._trigger_adb_sync,
+        )
+        self.audio = AudioWatcher(self.bus, self.caps.register_collector("audio_pipewire"))
+        self.media = MediaWatcher(self.caps.register_collector("media_mpris"))
+        self.notifs = NotificationWatcher(self.bus, self.caps.register_collector("notifications"))
+        self.gnome = GnomeWatcher(
+            self.bus,
+            self.caps.register_collector("gnome_wayland"),
+            idle_timeout_ms=int(self.cfg.data.get("gnome", {}).get("idle_timeout_ms", 120000)),
+        )
+        self.dev_hooks = DevHooksWatcher(
+            self.bus,
+            self.caps.register_collector("developer_hooks"),
+            watched_repos=self.cfg.watched_repos,
+            git_reconcile_sec=float(self.cfg.data.get("developer", {}).get("git_reconcile_sec", 15.0)),
+        )
+        self.fs_watcher = FilesystemWatcher(
+            self.bus,
+            watch_dirs=self.cfg.fs_watch_dirs,
+            health=self.caps.register_collector("filesystem"),
+            poll_sec=float(self.cfg.data.get("filesystem", {}).get("poll_sec", 2.5)),
+        )
+        self.agy_health = self.caps.register_collector("antigravity")
         self.weather = WeatherWatcher()
+
         self.clients: Set[ServerConnection] = set()
         self.last_payload_json: str = ""
+        self._last_sent_fingerprint: str = ""
+        self._last_sent_ts: float = 0.0
+        self._last_battery_ts: float = 0.0
+        self._sim_override: Optional[str] = None
+        self._sim_until: float = 0.0
         self._stop_event = asyncio.Event()
 
-    def _sync_notif_filters(self) -> None:
+    def _trigger_adb_sync(self) -> None:
+        if self.cfg.adb_auto_reverse:
+            asyncio.create_task(self.adb.sync_once())
+
+    def _sync_config_to_watchers(self) -> None:
         ncfg = self.cfg.data.get("notifications", {})
         self.notifs.priority_apps = [s.lower() for s in ncfg.get("priority_apps", [])]
         self.notifs.teams_keywords = [s.lower() for s in ncfg.get("teams_keywords", [])]
+        self.notifs.include_body = bool(ncfg.get("include_body", True))
+        self.connectivity.expose_ssid = bool(self.cfg.data.get("connectivity", {}).get("expose_ssid", True))
+        self.fs_watcher.watch_dirs = self.cfg.fs_watch_dirs
+        self.dev_hooks.watched_repos = self.cfg.watched_repos
 
     async def handle_client(self, ws: ServerConnection) -> None:
         self.clients.add(ws)
@@ -67,10 +133,27 @@ class TheThingDaemon:
         if cmd == "ping":
             await ws.send(json.dumps({"type": "pong"}))
         elif cmd == "media":
-            action = str(msg.get("action", ""))
-            await self.media.control(action)
+            await self.media.control(str(msg.get("action", "")))
         elif cmd == "dismiss_notif":
             self.notifs.dismiss()
+        elif cmd == "diagnostics":
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "diagnostics",
+                        "diagnostics": self.caps.diagnostics(),
+                        "recent_events": self.bus.recent(15),
+                    }
+                )
+            )
+        elif cmd == "simulate":
+            state = msg.get("state")
+            ttl = float(msg.get("ttl_sec", 8.0))
+            self._sim_override = str(state) if state else None
+            self._sim_until = time.time() + ttl
+        elif cmd == "simulate_event":
+            ev_type = str(msg.get("event", "build.succeeded"))
+            self.bus.emit(NormalizedEvent(ev_type, "simulator", msg.get("data") or {}, priority=90, ttl_sec=5.0))
 
     async def broadcast(self, payload_json: str) -> None:
         if not self.clients:
@@ -84,42 +167,109 @@ class TheThingDaemon:
         for ws in dead:
             self.clients.discard(ws)
 
+    def _payload_fingerprint(self, p: Dict[str, Any]) -> str:
+        # Exclude volatile timestamp & sub-1% float noise to prevent redundant broadcasts
+        slim = {
+            "primary": p["primary_state"],
+            "mood": p["mood_text"],
+            "char": p["character"],
+            "agy": p["antigravity"],
+            "media": p["media"],
+            "notif": p["notification"],
+            "sys": {
+                "cpu": int(round(p["system"]["cpu_percent"])),
+                "ram": int(round(p["system"]["ram_percent"])),
+                "batt": p["system"]["battery_percent"],
+                "plug": p["system"]["battery_plugged"],
+                "mic": p["system"]["mic_active"],
+                "lock": p["system"]["screen_locked"],
+            },
+            "layers": p["layers"],
+            "weather": p["weather"],
+            "temp": int(round(p["telemetry"]["cpu_temp_c"])) if p["telemetry"]["cpu_temp_c"] is not None else None,
+        }
+        return json.dumps(slim, sort_keys=True, separators=(",", ":"))
+
     async def poll_loop(self) -> None:
         adb_tick = 0
         while not self._stop_event.is_set():
             if self.cfg.reload_if_changed():
                 log.info("Reloaded config.yaml")
-                self._sync_notif_filters()
+                self._sync_config_to_watchers()
 
-            if self.cfg.adb_auto_reverse and adb_tick % 3 == 0:
+            # Reconcile ADB every 12 ticks (instant sync also happens on USB udev events)
+            if self.cfg.adb_auto_reverse and adb_tick % 12 == 0:
                 await self.adb.sync_once()
             adb_tick += 1
 
+            sys_cfg = self.cfg.data.get("system", {})
+            if sys_cfg.get("enabled", True):
+                self.sys_tel.sample(
+                    self.snap,
+                    psi_interval=float(sys_cfg.get("psi_interval_sec", 2.0)),
+                    thermal_interval=float(sys_cfg.get("thermal_interval_sec", 3.0)),
+                )
+
+            now = time.time()
+            batt_interval = float(sys_cfg.get("battery_interval_sec", 15.0))
+            if (now - self._last_battery_ts) >= batt_interval:
+                self._last_battery_ts = now
+                self.power.poll_sysfs(self.snap)
+
+            self.connectivity.apply_to(self.snap)
+            self.hardware.apply_to(self.snap)
+            self.audio.apply_to(self.snap)
+            self.gnome.apply_to(self.snap)
+            self.dev_hooks.apply_to(self.snap)
+
             agy_cfg = self.cfg.data.get("antigravity", {})
-            agy = inspect_antigravity(
-                watch_dirs=self.cfg.antigravity_dirs,
-                active_window_sec=float(agy_cfg.get("active_window_sec", 8.0)),
-                approval_stall_sec=float(agy_cfg.get("approval_stall_sec", 6.0)),
-            )
+            if agy_cfg.get("enabled", True):
+                agy = inspect_antigravity(
+                    watch_dirs=self.cfg.antigravity_dirs,
+                    active_window_sec=float(agy_cfg.get("active_window_sec", 8.0)),
+                    approval_stall_sec=float(agy_cfg.get("approval_stall_sec", 6.0)),
+                    bus=self.bus,
+                    health=self.agy_health,
+                )
+            else:
+                agy = AntigravityStatus()
 
             media_cfg = self.cfg.data.get("media", {})
-            media = await self.media.poll(
-                detect_raw_audio=bool(media_cfg.get("detect_raw_audio", True)),
-            )
+            if media_cfg.get("enabled", True):
+                media = await self.media.poll(
+                    detect_raw_audio=bool(media_cfg.get("detect_raw_audio", True)),
+                    raw_audio_active=self.audio.has_raw_playback,
+                )
+            else:
+                media = MediaStatus()
 
             notif_ttl = float(self.cfg.data.get("notifications", {}).get("bubble_ttl_sec", 10.0))
             notif = self.notifs.get_active(ttl_sec=notif_ttl)
-
-            sys_cfg = self.cfg.data.get("system", {})
-            sys_status = await poll_system(
-                detect_screen_lock=bool(sys_cfg.get("detect_screen_lock", True)),
-            )
             weather = await self.weather.get()
 
-            payload = build_state_payload(self.cfg, agy, media, notif, sys_status, weather)
+            payload = self.resolver.build_payload(
+                self.cfg,
+                agy,
+                media,
+                notif,
+                self.snap,
+                self.bus,
+                weather,
+                adb_devices=len(self.adb.connected_devices),
+            )
+
+            if self._sim_override and time.time() < self._sim_until:
+                payload["primary_state"] = self._sim_override
+                payload["mood_text"] = f"Simulated: {self._sim_override}"
+
+            fp = self._payload_fingerprint(payload)
             encoded = json.dumps(payload, separators=(",", ":"))
             self.last_payload_json = encoded
-            await self.broadcast(encoded)
+
+            if fp != self._last_sent_fingerprint or (now - self._last_sent_ts) >= self.cfg.heartbeat_sec:
+                self._last_sent_fingerprint = fp
+                self._last_sent_ts = now
+                await self.broadcast(encoded)
 
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.cfg.poll_interval)
@@ -127,28 +277,78 @@ class TheThingDaemon:
                 pass
 
     async def run(self) -> None:
-        self._sync_notif_filters()
-        self.notifs.start()
+        self._sync_config_to_watchers()
+        caps = await self.caps.probe()
+        log.info("Host capabilities: %s", {k: v for k, v in caps.items() if v})
+
+        if self.cfg.data.get("notifications", {}).get("enabled", True):
+            self.notifs.start()
+        if self.cfg.data.get("system", {}).get("enabled", True):
+            self.power.start()
+        if self.cfg.data.get("connectivity", {}).get("enabled", True):
+            self.connectivity.start()
+        if self.cfg.data.get("hardware", {}).get("enabled", True):
+            self.hardware.start()
+        if self.cfg.data.get("media", {}).get("enabled", True):
+            self.audio.start()
+        if self.cfg.data.get("gnome", {}).get("enabled", True):
+            self.gnome.start()
+        if self.cfg.data.get("developer", {}).get("enabled", True):
+            self.dev_hooks.start()
+        if self.cfg.data.get("filesystem", {}).get("enabled", True):
+            self.fs_watcher.start()
+
         if self.cfg.adb_auto_reverse:
             await self.adb.sync_once()
 
-        log.info("Starting The Thing daemon on ws://%s:%d", self.cfg.host, self.cfg.port)
+        log.info("Starting The Thing daemon v2 on ws://%s:%d", self.cfg.host, self.cfg.port)
         async with websockets.serve(self.handle_client, self.cfg.host, self.cfg.port):
             await self.poll_loop()
 
-        await self.notifs.stop()
+        await asyncio.gather(
+            self.notifs.stop(),
+            self.power.stop(),
+            self.connectivity.stop(),
+            self.hardware.stop(),
+            self.audio.stop(),
+            self.gnome.stop(),
+            self.dev_hooks.stop(),
+            self.fs_watcher.stop(),
+            return_exceptions=True,
+        )
 
     def stop(self) -> None:
         self._stop_event.set()
 
 
-def main() -> None:
-    root = Path(__file__).resolve().parent.parent
-    daemon = TheThingDaemon(root / "config.yaml")
+async def _print_diagnostics(host: str, port: int) -> None:
+    uri = f"ws://{host}:{port}"
+    async with websockets.connect(uri, open_timeout=3.0) as ws:
+        await ws.send(json.dumps({"cmd": "diagnostics"}))
+        for _ in range(5):
+            raw = await asyncio.wait_for(ws.recv(), timeout=3.0)
+            msg = json.loads(raw)
+            if msg.get("type") == "diagnostics":
+                print(json.dumps(msg, indent=2))
+                return
 
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="The Thing Desktop Companion Daemon")
+    parser.add_argument("--diagnostics", action="store_true", help="Query running daemon diagnostics and exit")
+    args = parser.parse_args()
+
+    root = Path(__file__).resolve().parent.parent
+    cfg = ConfigStore(root / "config.yaml")
+    cfg.reload_if_changed()
+
+    if args.diagnostics:
+        asyncio.run(_print_diagnostics(cfg.host, cfg.port))
+        return
+
+    daemon = TheThingDaemon(root / "config.yaml")
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, daemon.stop)
 

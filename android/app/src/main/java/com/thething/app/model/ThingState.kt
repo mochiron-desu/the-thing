@@ -15,6 +15,59 @@ data class ThingState(
     val notification: NotificationInfo? = null,
     val system: SystemInfo = SystemInfo(),
     val weather: WeatherInfo? = null,
+    val telemetry: TelemetryInfo = TelemetryInfo(),
+    val layers: LayersInfo = LayersInfo(),
+)
+
+@Serializable
+data class TelemetryInfo(
+    @SerialName("cpu_temp_c") val cpuTempC: Float? = null,
+    @SerialName("wifi_connected") val wifiConnected: Boolean = false,
+    @SerialName("vpn_connected") val vpnConnected: Boolean = false,
+    @SerialName("internet_ok") val internetOk: Boolean = true,
+    @SerialName("window_category") val windowCategory: String = "other",
+    @SerialName("git_branch") val gitBranch: String? = null,
+    @SerialName("git_dirty") val gitDirty: Boolean = false,
+    @SerialName("build_status") val buildStatus: String = "idle",
+    @SerialName("test_status") val testStatus: String = "idle",
+    @SerialName("adb_devices") val adbDevices: Int = 0,
+)
+
+@Serializable
+data class LayersInfo(
+    val base: String = "idle",
+    @SerialName("accessory_override") val accessoryOverride: String = "none",
+    val overlay: String = "none",
+    val objects: ObjectLayers = ObjectLayers(),
+    val environment: EnvLayers = EnvLayers(),
+    val reaction: ReactionInfo? = null,
+)
+
+@Serializable
+data class ObjectLayers(
+    @SerialName("code_speed") val codeSpeed: Float = 1f,
+    @SerialName("desk_clutter") val deskClutter: Int = 0,
+    @SerialName("fan_spin") val fanSpin: Boolean = false,
+    @SerialName("router_ok") val routerOk: Boolean = true,
+    @SerialName("vpn_shield") val vpnShield: Boolean = false,
+    @SerialName("phone_glow") val phoneGlow: Boolean = false,
+    @SerialName("second_monitor") val secondMonitor: Boolean = false,
+    @SerialName("charging_led") val chargingLed: Boolean = false,
+    @SerialName("battery_low") val batteryLow: Boolean = false,
+)
+
+@Serializable
+data class EnvLayers(
+    @SerialName("heat_shimmer") val heatShimmer: Boolean = false,
+    @SerialName("dim_lights") val dimLights: Boolean = false,
+    val confetti: Boolean = false,
+)
+
+@Serializable
+data class ReactionInfo(
+    val id: String = "",
+    val type: String = "",
+    val source: String = "",
 )
 
 @Serializable

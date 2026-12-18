@@ -39,6 +39,14 @@ class SceneBrain(private val room: Room) {
         isMediaPlaying: Boolean = false,
         hasNotification: Boolean = false,
         weatherCondition: String = "clear",
+        codeSpeed: Float = 1f,
+        deskClutter: Int = 0,
+        chargingLed: Boolean = false,
+        batteryLow: Boolean = false,
+        heatShimmer: Boolean = false,
+        dimLights: Boolean = false,
+        confetti: Boolean = false,
+        baseLayer: String = "idle",
     ) {
         if (tapHappyTimer > 0f) tapHappyTimer -= dt
 
@@ -81,8 +89,13 @@ class SceneBrain(private val room: Room) {
         rig.headphonesOn = isMediaPlaying && activeState != "on_call" && activeState != "sleeping"
         env.isListeningMusic = isMediaPlaying
         env.weather = weatherCondition
-        env.lampOn = activeState != "sleeping"
+        env.lampOn = activeState != "sleeping" && !dimLights
         env.phoneAlert = hasNotification || activeState == "teams_notif"
+        env.deskClutter = deskClutter
+        env.chargingLed = chargingLed
+        env.batteryLow = batteryLow
+        env.heatShimmer = heatShimmer
+        env.confetti = confetti
         env.screen = when (activeState) {
             "sleeping" -> ScreenMode.OFF
             "working" -> ScreenMode.CODE
@@ -90,10 +103,11 @@ class SceneBrain(private val room: Room) {
             "on_call" -> ScreenMode.CALL
             "media" -> ScreenMode.MUSIC
             "overheated" -> ScreenMode.HOT
-            else -> ScreenMode.IDLE
+            else -> if (baseLayer in listOf("coding", "terminal", "build_running", "testing")) ScreenMode.CODE else ScreenMode.IDLE
         }
-        if (activeState == "working" || activeState == "approval_needed") {
-            env.codeScroll += dt * (if (activeState == "working") 2.6f else 0.4f)
+        if (activeState == "working" || activeState == "approval_needed" || baseLayer in listOf("coding", "build_running", "testing")) {
+            val mult = if (activeState == "approval_needed") 0.4f else codeSpeed.coerceIn(0.4f, 3.5f)
+            env.codeScroll += dt * 2.2f * mult
         }
         env.mugOnDesk = !(activeState == "idle" && currentIdleBehavior == 1 && !hopping && abs(rig.x - room.chaiX) < 3f)
 

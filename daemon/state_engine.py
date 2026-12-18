@@ -4,110 +4,284 @@ import time
 from typing import Any, Dict, Optional
 
 from daemon.config import ConfigStore
+from daemon.events import EventBus, NormalizedEvent
+from daemon.telemetry import DerivedStateTracker, TelemetrySnapshot
 from daemon.watchers.antigravity import AntigravityStatus
 from daemon.watchers.media import MediaStatus
 from daemon.watchers.notifications import NotificationEvent
-from daemon.watchers.system import SystemStatus
 from daemon.watchers.weather import WeatherStatus
 
 
-def build_state_payload(
-    cfg: ConfigStore,
-    agy: AntigravityStatus,
-    media: MediaStatus,
-    notif: Optional[NotificationEvent],
-    sys_status: SystemStatus,
-    weather: Optional[WeatherStatus] = None,
-) -> Dict[str, Any]:
-    high_cpu = float(cfg.data["system"].get("high_cpu_threshold", 80.0))
+class LayeredStateResolver:
+    """
+    Resolves telemetry, discrete events, and derived states into:
+    1. Backward-compatible `primary_state` + `mood_text`
+    2. 7-dimension `layers` model so states (coding + music + thermal + notif + weather) coexist cleanly
+    with cooldown/dwell smoothing to avoid flicker.
+    """
 
-    # Priority State Machine:
-    # 1. on_call (mic active)
-    # 2. approval_needed (Antigravity waiting)
-    # 3. teams_notif (recent Teams/priority notification)
-    # 4. working (Antigravity actively running)
-    # 5. media (music/video playing)
-    # 6. sleeping (screen locked)
-    # 7. overheated (high CPU)
-    # 8. idle
-    if sys_status.mic_active:
-        primary = "on_call"
-        mood = "On a call, keeping quiet"
-    elif agy.state == "approval_needed":
-        primary = "approval_needed"
-        mood = agy.detail or "Waiting for your approval!"
-    elif notif is not None:
-        primary = "teams_notif"
-        mood = f"{notif.app}: {notif.summary}" if notif.summary else f"New {notif.app} ping!"
-    elif agy.state == "working":
-        primary = "working"
-        mood = agy.detail or "Antigravity is cooking..."
-    elif media.playing:
-        primary = "media"
-        if media.artist and media.title:
-            mood = f"{media.artist} - {media.title}"
+    def __init__(self) -> None:
+        self._last_base = "idle"
+        self._last_base_ts = 0.0
+        self.derived_tracker = DerivedStateTracker()
+
+    def build_payload(
+        self,
+        cfg: ConfigStore,
+        agy: AntigravityStatus,
+        media: MediaStatus,
+        notif: Optional[NotificationEvent],
+        snap: TelemetrySnapshot,
+        bus: EventBus,
+        weather: Optional[WeatherStatus] = None,
+        adb_devices: int = 0,
+    ) -> Dict[str, Any]:
+        now = time.time()
+        high_cpu = float(cfg.data["system"].get("high_cpu_threshold", 80.0))
+        high_temp = float(cfg.data["system"].get("high_temp_threshold", 80.0))
+        derived = self.derived_tracker.update(snap, high_cpu_thresh=high_cpu, high_temp_thresh=high_temp)
+
+        # 1. Backward-compatible primary_state
+        if snap.mic_active:
+            primary = "on_call"
+            mood = "On a call, keeping quiet"
+        elif agy.state == "approval_needed":
+            primary = "approval_needed"
+            mood = agy.detail or "Waiting for your approval!"
+        elif notif is not None:
+            primary = "teams_notif"
+            mood = f"{notif.app}: {notif.summary}" if notif.summary else f"New {notif.app} ping!"
+        elif agy.state == "working":
+            primary = "working"
+            mood = agy.detail or "Antigravity is cooking..."
+        elif snap.build_status == "running":
+            primary = "working"
+            mood = f"Building ({snap.build_tool or 'project'})..."
+        elif snap.test_status == "running":
+            primary = "working"
+            mood = "Running tests..."
+        elif media.playing:
+            primary = "media"
+            if media.artist and media.title:
+                mood = f"{media.artist} - {media.title}"
+            else:
+                mood = media.title or "Vibing to music"
+        elif snap.screen_locked:
+            primary = "sleeping"
+            mood = "Laptop locked... zzz"
+        elif derived["cpu_high"] or derived["thermal_warning"]:
+            primary = "overheated"
+            if snap.cpu_temp_c is not None and derived["thermal_warning"]:
+                mood = f"Warm at {snap.cpu_temp_c:.0f}C ({snap.cpu_percent:.0f}% CPU)"
+            else:
+                mood = f"CPU sweating at {snap.cpu_percent:.0f}%"
         else:
-            mood = media.title or "Vibing to music"
-    elif sys_status.screen_locked:
-        primary = "sleeping"
-        mood = "Laptop locked... zzz"
-    elif sys_status.cpu_percent >= high_cpu:
-        primary = "overheated"
-        mood = f"CPU sweating at {sys_status.cpu_percent:.0f}%"
-    else:
-        primary = "idle"
-        mood = "Chilling on your desk"
+            primary = "idle"
+            if snap.user_idle:
+                mood = "Taking a breather"
+            elif snap.window_category == "ide":
+                mood = "Deep in the code"
+            elif snap.window_category == "terminal":
+                mood = "Working in terminal"
+            elif snap.window_category == "browser":
+                mood = "Browsing & researching"
+            else:
+                mood = "Chilling on your desk"
 
-    char_cfg = cfg.data.get("character", {})
+        # 2. Layered Base Activity (with 2.0s dwell smoothing for non-urgent transitions)
+        if snap.screen_locked or snap.system_suspending:
+            candidate_base = "sleeping"
+        elif snap.mic_active:
+            candidate_base = "call"
+        elif agy.state == "approval_needed":
+            candidate_base = "approval"
+        elif snap.build_status == "running":
+            candidate_base = "build_running"
+        elif snap.test_status == "running":
+            candidate_base = "testing"
+        elif agy.state == "working":
+            candidate_base = "coding"
+        elif snap.window_category == "ide" and not snap.user_idle:
+            candidate_base = "coding"
+        elif snap.window_category == "terminal" and not snap.user_idle:
+            candidate_base = "terminal"
+        elif snap.window_category == "browser" and not snap.user_idle:
+            candidate_base = "browser"
+        elif media.playing:
+            candidate_base = "media_chill"
+        elif snap.user_idle:
+            candidate_base = "reading"
+        else:
+            candidate_base = "idle"
 
-    return {
-        "type": "state",
-        "timestamp": time.time(),
-        "primary_state": primary,
-        "mood_text": mood,
-        "character": {
-            "name": char_cfg.get("name", "The Thing"),
-            "palette": char_cfg.get("palette", "cyber_mint"),
-            "accessory": char_cfg.get("accessory", "none"),
-        },
-        "antigravity": {
-            "state": agy.state,
-            "active_sessions": agy.active_sessions,
-            "current_tool": agy.current_tool,
-            "detail": agy.detail,
-        },
-        "media": {
-            "playing": media.playing,
-            "player": media.player,
-            "title": media.title,
-            "artist": media.artist,
-        },
-        "notification": (
+        urgent = candidate_base in ("call", "approval", "sleeping")
+        if urgent or candidate_base == self._last_base or (now - self._last_base_ts) >= 2.0:
+            self._last_base = candidate_base
+            self._last_base_ts = now
+        base_activity = self._last_base
+
+        # 3. Accessory override layer
+        if snap.mic_active:
+            acc_override = "headset"
+        elif snap.build_status == "running":
+            acc_override = "goggles"
+        elif agy.state == "approval_needed":
+            acc_override = "amber_flag"
+        elif snap.vpn_connected:
+            acc_override = "disguise_vpn"
+        elif media.playing or snap.bt_audio_connected or snap.output_device_type in ("headphones", "bluetooth"):
+            acc_override = "headphones"
+        else:
+            acc_override = "none"
+
+        # 4. Character overlay layer
+        if derived["thermal_warning"] or derived["cpu_high"]:
+            overlay = "sweat"
+        elif derived["memory_pressure"] or derived["io_pressure"]:
+            overlay = "papers_clutter"
+        elif media.playing:
+            overlay = "music_notes"
+        elif derived["battery_critical"]:
+            overlay = "tired"
+        else:
+            overlay = "none"
+
+        # 5. Temporary reaction from bounded EventBus
+        reaction_ev: Optional[NormalizedEvent] = bus.active_reaction(now)
+        reaction_obj = (
             {
-                "app": notif.app,
-                "summary": notif.summary,
-                "body": notif.body,
-                "is_teams": notif.is_teams,
+                "id": reaction_ev.id,
+                "type": reaction_ev.type,
+                "source": reaction_ev.source,
+                "ttl_sec": reaction_ev.ttl_sec,
+                "data": reaction_ev.data,
             }
-            if notif
+            if reaction_ev
             else None
-        ),
-        "system": {
-            "cpu_percent": sys_status.cpu_percent,
-            "ram_percent": sys_status.ram_percent,
-            "battery_percent": sys_status.battery_percent,
-            "battery_plugged": sys_status.battery_plugged,
-            "mic_active": sys_status.mic_active,
-            "screen_locked": sys_status.screen_locked,
-        },
-        "weather": (
-            {
-                "condition": weather.condition,
-                "temp_c": weather.temp_c,
-                "city": weather.city,
-                "is_day": weather.is_day,
-            }
-            if weather
-            else None
-        ),
-    }
+        )
+
+        # 6. Object & environment layers
+        desk_clutter = 0
+        if snap.git_dirty:
+            desk_clutter += 1
+        if snap.ram_percent >= 75.0 or derived["memory_pressure"]:
+            desk_clutter += 1
+        if snap.git_conflict or derived["io_pressure"]:
+            desk_clutter += 1
+
+        char_cfg = cfg.data.get("character", {})
+        return {
+            "schema": "2.0",
+            "type": "state",
+            "timestamp": round(now, 3),
+            "primary_state": primary,
+            "mood_text": mood,
+            "character": {
+                "name": char_cfg.get("name", "The Thing"),
+                "palette": char_cfg.get("palette", "cyber_mint"),
+                "accessory": char_cfg.get("accessory", "none"),
+            },
+            "antigravity": {
+                "state": agy.state,
+                "active_sessions": agy.active_sessions,
+                "current_tool": agy.current_tool,
+                "detail": agy.detail,
+                "phase": agy.phase,
+            },
+            "media": {
+                "playing": media.playing,
+                "player": media.player,
+                "title": media.title,
+                "artist": media.artist,
+                "album": media.album,
+            },
+            "notification": (
+                {
+                    "app": notif.app,
+                    "summary": notif.summary,
+                    "body": notif.body,
+                    "is_teams": notif.is_teams,
+                }
+                if notif
+                else None
+            ),
+            "system": {
+                "cpu_percent": snap.cpu_percent,
+                "ram_percent": snap.ram_percent,
+                "battery_percent": snap.battery_percent,
+                "battery_plugged": snap.battery_plugged,
+                "mic_active": snap.mic_active,
+                "screen_locked": snap.screen_locked,
+            },
+            "telemetry": {
+                "cpu_freq_mhz": snap.cpu_freq_mhz,
+                "cpu_temp_c": snap.cpu_temp_c,
+                "fan_rpm": snap.fan_rpm,
+                "thermal_throttling": snap.thermal_throttling,
+                "ram_available_mb": snap.ram_available_mb,
+                "swap_percent": snap.swap_percent,
+                "psi_cpu": snap.psi_cpu_some10,
+                "psi_io": snap.psi_io_some10,
+                "psi_mem": snap.psi_mem_some10,
+                "disk_read_kbps": snap.disk_read_kbps,
+                "disk_write_kbps": snap.disk_write_kbps,
+                "disk_percent": snap.disk_percent,
+                "net_rx_kbps": snap.net_rx_kbps,
+                "net_tx_kbps": snap.net_tx_kbps,
+                "battery_state": snap.battery_state,
+                "energy_rate_w": snap.energy_rate_w,
+                "wifi_connected": snap.wifi_connected,
+                "vpn_connected": snap.vpn_connected,
+                "internet_ok": snap.internet_ok,
+                "latency_ms": snap.latency_ms,
+                "bt_devices": len(snap.bt_devices),
+                "bt_audio": snap.bt_audio_connected,
+                "external_monitors": snap.external_monitors,
+                "active_audio_streams": snap.active_audio_streams,
+                "mic_muted": snap.mic_muted,
+                "output_device": snap.output_device_type,
+                "window_category": snap.window_category,
+                "workspace_idx": snap.workspace_idx,
+                "fullscreen": snap.fullscreen,
+                "user_idle": snap.user_idle,
+                "git_branch": snap.git_branch,
+                "git_dirty": snap.git_dirty,
+                "build_status": snap.build_status,
+                "test_status": snap.test_status,
+                "adb_devices": adb_devices,
+            },
+            "derived": derived,
+            "layers": {
+                "base": base_activity,
+                "accessory_override": acc_override,
+                "overlay": overlay,
+                "objects": {
+                    "code_speed": round(max(0.4, min(3.5, snap.cpu_percent / 28.0)), 2),
+                    "desk_clutter": desk_clutter,
+                    "fan_spin": derived["thermal_warning"] or derived["cpu_high"] or (snap.fan_rpm or 0) > 0,
+                    "router_ok": (snap.wifi_connected or snap.ethernet_connected) and snap.internet_ok,
+                    "vpn_shield": snap.vpn_connected,
+                    "phone_glow": adb_devices > 0 or notif is not None,
+                    "second_monitor": snap.external_monitors > 0,
+                    "charging_led": snap.battery_state in ("charging", "full"),
+                    "battery_low": derived["battery_low"],
+                    "mic_muted": snap.mic_muted,
+                },
+                "environment": {
+                    "heat_shimmer": derived["thermal_warning"],
+                    "dim_lights": snap.screen_locked or snap.user_idle,
+                    "confetti": reaction_ev is not None and reaction_ev.type in ("build.succeeded", "test.passed", "power.full", "agent.completed"),
+                },
+                "reaction": reaction_obj,
+            },
+            "weather": (
+                {
+                    "condition": weather.condition,
+                    "temp_c": weather.temp_c,
+                    "city": weather.city,
+                    "is_day": weather.is_day,
+                }
+                if weather
+                else None
+            ),
+        }

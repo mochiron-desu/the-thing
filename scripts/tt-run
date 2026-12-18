@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Wrapper for explicit build/test commands:
+#   tt-run build ./gradlew assembleDebug
+#   tt-run test pytest -q
+set -uo pipefail
+
+KIND="${1:-build}"
+shift || true
+if [ "$#" -eq 0 ]; then
+    echo "Usage: tt-run <build|test> <command...>" >&2
+    exit 2
+fi
+
+TOOL="$(basename "$1")"
+SOCK="${XDG_RUNTIME_DIR:-/tmp}/the-thing-hooks.sock"
+if [ ! -S "$SOCK" ]; then
+    SOCK="/tmp/the-thing-$(id -u)-hooks.sock"
+fi
+
+_emit() {
+    local ev="$1"
+    local payload="$2"
+    if [ -S "$SOCK" ]; then
+        python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(0.3); s.connect(sys.argv[1]); s.sendall(sys.argv[2].encode()); s.close()" "$SOCK" "$payload" 2>/dev/null || true
+    fi
+}
+
+START_TS=$(date +%s.%N)
+_emit "${KIND}.started" "{\"type\":\"${KIND}.started\",\"source\":\"wrapper\",\"data\":{\"tool\":\"${TOOL}\",\"cwd\":\"$PWD\"}}"
+"$@"
+RC=$?
+END_TS=$(date +%s.%N)
+DUR=$(python3 -c "print(round($END_TS - $START_TS, 2))")
+
+if [ "$RC" -eq 0 ]; then
+    EV=$([ "$KIND" = "test" ] && echo "test.passed" || echo "build.succeeded")
+else
+    EV=$([ "$KIND" = "test" ] && echo "test.failed" || echo "build.failed")
+fi
+_emit "$EV" "{\"type\":\"$EV\",\"source\":\"wrapper\",\"data\":{\"tool\":\"${TOOL}\",\"exit_code\":$RC,\"duration_sec\":$DUR,\"cwd\":\"$PWD\"}}"
+exit $RC

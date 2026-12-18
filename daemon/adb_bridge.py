@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Set
+from typing import Optional, Set
+
+from daemon.events import EventBus, NormalizedEvent
 
 log = logging.getLogger("the_thing.adb")
 
@@ -10,13 +12,15 @@ ANDROID_COMPONENT = "com.thething.app/.MainActivity"
 
 
 class AdbBridge:
-    """Maintains `adb reverse tcp:<port> tcp:<port>` and auto-launches the app on connect."""
+    """Maintains `adb reverse tcp:<port> tcp:<port>` and auto-launches the app on USB attach."""
 
-    def __init__(self, port: int, auto_launch: bool = True) -> None:
+    def __init__(self, port: int, auto_launch: bool = True, bus: Optional[EventBus] = None) -> None:
         self.port = port
         self.auto_launch = auto_launch
+        self.bus = bus
         self._reversed_serials: Set[str] = set()
         self.connected_devices: list[str] = []
+        self._lock = asyncio.Lock()
 
     async def _run_adb(self, *args: str) -> tuple[int, str]:
         try:
@@ -34,38 +38,56 @@ class AdbBridge:
             return 1, str(exc)
 
     async def sync_once(self) -> list[str]:
-        rc, out = await self._run_adb("devices")
-        if rc != 0:
-            self.connected_devices = []
-            self._reversed_serials.clear()
-            return []
+        async with self._lock:
+            rc, out = await self._run_adb("devices")
+            if rc != 0:
+                self.connected_devices = []
+                self._reversed_serials.clear()
+                return []
 
-        active: list[str] = []
-        for line in out.splitlines()[1:]:
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] == "device":
-                active.append(parts[0])
+            active: list[str] = []
+            unauthorized: list[str] = []
+            for line in out.splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 2:
+                    if parts[1] == "device":
+                        active.append(parts[0])
+                    elif parts[1] == "unauthorized":
+                        unauthorized.append(parts[0])
 
-        # Drop disconnected devices so re-plugging triggers reverse + launch again
-        self._reversed_serials &= set(active)
+            if unauthorized and self.bus:
+                self.bus.emit(
+                    NormalizedEvent("adb.unauthorized", "adb", {"serials": unauthorized}, priority=66, ttl_sec=6.0),
+                    dedup_window_sec=10.0,
+                )
 
-        for serial in active:
-            if serial not in self._reversed_serials:
-                spec = f"tcp:{self.port}"
-                rrc, rout = await self._run_adb("-s", serial, "reverse", spec, spec)
-                if rrc == 0:
-                    log.info("ADB reverse active for %s on port %d", serial, self.port)
-                    self._reversed_serials.add(serial)
-                    if self.auto_launch:
-                        lrc, lout = await self._run_adb(
-                            "-s", serial, "shell", "am", "start", "-n", ANDROID_COMPONENT
-                        )
-                        if lrc == 0:
-                            log.info("Auto-launched The Thing on %s", serial)
-                        else:
-                            log.warning("Auto-launch failed on %s: %s", serial, lout)
-                else:
-                    log.warning("ADB reverse failed for %s: %s", serial, rout)
+            prev_set = set(self.connected_devices)
+            cur_set = set(active)
+            for gone in prev_set - cur_set:
+                if self.bus:
+                    self.bus.emit(NormalizedEvent("adb.disconnected", "adb", {"serial": gone}, priority=55, ttl_sec=4.0))
 
-        self.connected_devices = active
-        return active
+            self._reversed_serials &= cur_set
+
+            for serial in active:
+                if serial not in self._reversed_serials:
+                    spec = f"tcp:{self.port}"
+                    rrc, rout = await self._run_adb("-s", serial, "reverse", spec, spec)
+                    if rrc == 0:
+                        log.info("ADB reverse active for %s on port %d", serial, self.port)
+                        self._reversed_serials.add(serial)
+                        if self.bus:
+                            self.bus.emit(NormalizedEvent("adb.connected", "adb", {"serial": serial}, priority=66, ttl_sec=4.5))
+                        if self.auto_launch:
+                            lrc, lout = await self._run_adb(
+                                "-s", serial, "shell", "am", "start", "-n", ANDROID_COMPONENT
+                            )
+                            if lrc == 0:
+                                log.info("Auto-launched The Thing on %s", serial)
+                            else:
+                                log.warning("Auto-launch failed on %s: %s", serial, lout)
+                    else:
+                        log.warning("ADB reverse failed for %s: %s", serial, rout)
+
+            self.connected_devices = active
+            return active

@@ -111,6 +111,9 @@ fun ThingScreen(
     var currentAccessory by remember { mutableStateOf(customization.accessoryId) }
     currentAccessory = customization.accessoryId
 
+    var currentLayers by remember { mutableStateOf(state.layers) }
+    currentLayers = state.layers
+
     // 30fps pixel engine loop
     LaunchedEffect(resolvedTheme) {
         var t = 0f
@@ -121,13 +124,22 @@ fun ThingScreen(
             lastNs = nowNs
             t += dt
 
+            val lyr = currentLayers
             brain.update(
                 dt = dt,
                 t = t,
                 activeState = currentActiveState,
-                isMediaPlaying = currentMediaPlaying,
+                isMediaPlaying = currentMediaPlaying || lyr.accessoryOverride == "headphones",
                 hasNotification = currentHasNotif,
                 weatherCondition = currentWeatherCond,
+                codeSpeed = lyr.objects.codeSpeed,
+                deskClutter = lyr.objects.deskClutter,
+                chargingLed = lyr.objects.chargingLed,
+                batteryLow = lyr.objects.batteryLow,
+                heatShimmer = lyr.environment.heatShimmer,
+                dimLights = lyr.environment.dimLights,
+                confetti = lyr.environment.confetti,
+                baseLayer = lyr.base,
             )
             frameBuf.copyFrom(if (brain.env.lampOn) bakedLit else bakedNight)
             room.drawDynamic(frameBuf, t, brain.env, resolvedTheme)

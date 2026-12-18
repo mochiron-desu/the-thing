@@ -4,7 +4,9 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
+
+from daemon.events import CollectorHealth, EventBus, NormalizedEvent
 
 
 @dataclass
@@ -13,6 +15,11 @@ class AntigravityStatus:
     active_sessions: int = 0
     current_tool: Optional[str] = None
     detail: Optional[str] = None
+    phase: str = "idle"  # idle | reading | coding | executing | testing | approval
+
+
+# Cache transcript tail parse by (path_str -> (mtime, size, AntigravityStatus))
+_CACHE: Dict[str, Tuple[float, int, AntigravityStatus]] = {}
 
 
 def _read_tail_lines(path: Path, max_bytes: int = 16384) -> List[str]:
@@ -24,19 +31,37 @@ def _read_tail_lines(path: Path, max_bytes: int = 16384) -> List[str]:
             chunk = f.read().decode("utf-8", errors="replace")
         lines = chunk.splitlines()
         if size > max_bytes and lines:
-            lines = lines[1:]  # drop partial first line
+            lines = lines[1:]
         return lines
     except Exception:
         return []
+
+
+def _classify_tool_phase(tool_name: Optional[str]) -> str:
+    if not tool_name:
+        return "coding"
+    t = tool_name.lower()
+    if any(k in t for k in ("read", "grep", "find", "list", "search")):
+        return "reading"
+    if any(k in t for k in ("write", "edit", "replace")):
+        return "coding"
+    if "run_command" in t:
+        return "executing"
+    if "ask" in t:
+        return "approval"
+    return "executing"
 
 
 def inspect_antigravity(
     watch_dirs: List[Path],
     active_window_sec: float = 8.0,
     approval_stall_sec: float = 6.0,
+    bus: Optional[EventBus] = None,
+    health: Optional[CollectorHealth] = None,
 ) -> AntigravityStatus:
+    t0 = time.perf_counter()
     now = time.time()
-    active_conv_ids: List[tuple[float, Path, str]] = []
+    active_conv_ids: List[Tuple[float, int, Path, str]] = []
 
     for base in watch_dirs:
         presence_dir = base / "presence"
@@ -47,18 +72,37 @@ def inspect_antigravity(
                 conv_id = lock_file.stem
                 transcript = base / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
                 if transcript.is_file():
-                    mtime = transcript.stat().st_mtime
-                    active_conv_ids.append((mtime, transcript, conv_id))
+                    st = transcript.stat()
+                    active_conv_ids.append((st.st_mtime, st.st_size, transcript, conv_id))
         except Exception:
             continue
 
     if not active_conv_ids:
-        return AntigravityStatus(state="idle", active_sessions=0)
+        res = AntigravityStatus(state="idle", active_sessions=0, phase="idle")
+        if health:
+            health.record_ok((time.perf_counter() - t0) * 1000.0, "idle (0 sessions)")
+        return res
 
-    # Sort by most recently updated transcript
     active_conv_ids.sort(key=lambda item: item[0], reverse=True)
-    most_recent_mtime, transcript_path, _ = active_conv_ids[0]
+    most_recent_mtime, size, transcript_path, conv_id = active_conv_ids[0]
     age = now - most_recent_mtime
+    cache_key = str(transcript_path)
+    cached = _CACHE.get(cache_key)
+
+    # Short-circuit file read if transcript hasn't changed AND isn't near an age threshold
+    if cached and cached[0] == most_recent_mtime and cached[1] == size:
+        prev_status = cached[2]
+        if prev_status.state == "idle" or (prev_status.state == "approval_needed" and age <= 300.0):
+            res = AntigravityStatus(
+                state=prev_status.state,
+                active_sessions=len(active_conv_ids),
+                current_tool=prev_status.current_tool,
+                detail=prev_status.detail,
+                phase=prev_status.phase,
+            )
+            if health:
+                health.record_ok((time.perf_counter() - t0) * 1000.0, f"{res.state} ({res.active_sessions} sess)")
+            return res
 
     lines = _read_tail_lines(transcript_path)
     last_entry = None
@@ -74,48 +118,59 @@ def inspect_antigravity(
 
     if not last_entry:
         state = "working" if age <= active_window_sec else "idle"
-        return AntigravityStatus(state=state, active_sessions=len(active_conv_ids))
+        res = AntigravityStatus(state=state, active_sessions=len(active_conv_ids), phase="coding" if state == "working" else "idle")
+        _CACHE[cache_key] = (most_recent_mtime, size, res)
+        return res
 
     entry_type = last_entry.get("type", "")
     tool_calls = last_entry.get("tool_calls") or []
     tool_names = [tc.get("name") for tc in tool_calls if isinstance(tc, dict) and tc.get("name")]
+    last_tool = tool_names[-1] if tool_names else None
 
-    # Heuristic 1: Explicit ask_question waiting for user input
     if "ask_question" in tool_names and age >= 1.5:
-        return AntigravityStatus(
+        res = AntigravityStatus(
             state="approval_needed",
             active_sessions=len(active_conv_ids),
             current_tool="ask_question",
             detail="Waiting for your answer",
+            phase="approval",
         )
-
-    # Heuristic 2: Model emitted tool calls and stalled waiting for approval/execution
-    if entry_type == "PLANNER_RESPONSE" and tool_names:
+    elif entry_type == "PLANNER_RESPONSE" and tool_names:
         if age >= approval_stall_sec and age <= 300.0:
-            return AntigravityStatus(
+            res = AntigravityStatus(
                 state="approval_needed",
                 active_sessions=len(active_conv_ids),
-                current_tool=tool_names[-1],
-                detail=f"Pending: {tool_names[-1]}",
+                current_tool=last_tool,
+                detail=f"Pending: {last_tool}",
+                phase="approval",
             )
-        if age <= active_window_sec:
-            return AntigravityStatus(
+        elif age <= active_window_sec:
+            res = AntigravityStatus(
                 state="working",
                 active_sessions=len(active_conv_ids),
-                current_tool=tool_names[-1],
-                detail=f"Running {tool_names[-1]}",
+                current_tool=last_tool,
+                detail=f"Running {last_tool}",
+                phase=_classify_tool_phase(last_tool),
             )
-
-    # Heuristic 3: Recent tool output or user input -> agent is actively working
-    if age <= active_window_sec:
+        else:
+            res = AntigravityStatus(state="idle", active_sessions=len(active_conv_ids), phase="idle")
+    elif age <= active_window_sec:
         if entry_type == "PLANNER_RESPONSE" and not tool_names:
-            # Final text response just landed
-            return AntigravityStatus(state="idle", active_sessions=len(active_conv_ids))
-        return AntigravityStatus(
-            state="working",
-            active_sessions=len(active_conv_ids),
-            current_tool=tool_names[-1] if tool_names else None,
-            detail="Thinking...",
-        )
+            res = AntigravityStatus(state="idle", active_sessions=len(active_conv_ids), phase="idle")
+            if bus and cached and cached[2].state == "working":
+                bus.emit(NormalizedEvent("agent.completed", "antigravity", {"session": conv_id[:8]}, priority=64, ttl_sec=5.0))
+        else:
+            res = AntigravityStatus(
+                state="working",
+                active_sessions=len(active_conv_ids),
+                current_tool=last_tool,
+                detail="Thinking...",
+                phase=_classify_tool_phase(last_tool),
+            )
+    else:
+        res = AntigravityStatus(state="idle", active_sessions=len(active_conv_ids), phase="idle")
 
-    return AntigravityStatus(state="idle", active_sessions=len(active_conv_ids))
+    _CACHE[cache_key] = (most_recent_mtime, size, res)
+    if health:
+        health.record_ok((time.perf_counter() - t0) * 1000.0, f"{res.state}/{res.phase} ({res.active_sessions} sess)")
+    return res

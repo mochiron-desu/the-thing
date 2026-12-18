@@ -1,0 +1,7 @@
+{
+  "uuid": "the-thing-bridge@thething.local",
+  "name": "The Thing GNOME Bridge",
+  "description": "Lightweight local session D-Bus bridge for The Thing desktop companion (app category, workspace, fullscreen, lock/idle). Never transmits window titles.",
+  "shell-version": ["45", "46", "47"],
+  "version": 1
+}
