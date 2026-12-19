@@ -17,6 +17,20 @@ data class ThingState(
     val weather: WeatherInfo? = null,
     val telemetry: TelemetryInfo = TelemetryInfo(),
     val layers: LayersInfo = LayersInfo(),
+    val background: BackgroundInfo = BackgroundInfo(),
+)
+
+@Serializable
+data class BackgroundInfo(
+    val active: Boolean = false,
+    val activities: List<BgActivity> = emptyList(),
+)
+
+@Serializable
+data class BgActivity(
+    val kind: String = "",
+    val label: String = "",
+    val intensity: Float = 0f,
 )
 
 @Serializable
@@ -132,5 +146,6 @@ data class ThingCustomization(
     val keepScreenOn: Boolean = true,
     val oledShift: Boolean = true,
     val showVitals: Boolean = true,
+    val soundAlerts: Boolean = true,
     val previewState: String? = null, // null = live from laptop
 )

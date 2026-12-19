@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from daemon.config import ConfigStore
 from daemon.events import EventBus, NormalizedEvent
@@ -35,6 +35,7 @@ class LayeredStateResolver:
         bus: EventBus,
         weather: Optional[WeatherStatus] = None,
         adb_devices: int = 0,
+        background: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         now = time.time()
         high_cpu = float(cfg.data["system"].get("high_cpu_threshold", 80.0))
@@ -51,6 +52,9 @@ class LayeredStateResolver:
         elif notif is not None:
             primary = "teams_notif"
             mood = f"{notif.app}: {notif.summary}" if notif.summary else f"New {notif.app} ping!"
+        elif snap.screen_locked or snap.system_suspending:
+            primary = "sleeping"
+            mood = "Laptop locked... zzz"
         elif agy.state == "working":
             primary = "working"
             mood = agy.detail or "Antigravity is cooking..."
@@ -66,9 +70,6 @@ class LayeredStateResolver:
                 mood = f"{media.artist} - {media.title}"
             else:
                 mood = media.title or "Vibing to music"
-        elif snap.screen_locked:
-            primary = "sleeping"
-            mood = "Laptop locked... zzz"
         elif derived["cpu_high"] or derived["thermal_warning"]:
             primary = "overheated"
             if snap.cpu_temp_c is not None and derived["thermal_warning"]:
@@ -168,6 +169,12 @@ class LayeredStateResolver:
             desk_clutter += 1
         if snap.git_conflict or derived["io_pressure"]:
             desk_clutter += 1
+
+        # 7. Background activity showcase: only when The Thing is idle and the user is away
+        bg_list = background or []
+        bg_active = primary == "idle" and snap.user_idle and not snap.screen_locked and bool(bg_list)
+        if bg_active:
+            mood = str(bg_list[0]["label"])
 
         char_cfg = cfg.data.get("character", {})
         return {
@@ -274,6 +281,7 @@ class LayeredStateResolver:
                 },
                 "reaction": reaction_obj,
             },
+            "background": {"active": bg_active, "activities": bg_list},
             "weather": (
                 {
                     "condition": weather.condition,

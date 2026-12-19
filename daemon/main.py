@@ -13,6 +13,7 @@ import websockets
 from websockets.asyncio.server import ServerConnection
 
 from daemon.adb_bridge import AdbBridge
+from daemon.background import BackgroundActivityTracker
 from daemon.config import ConfigStore
 from daemon.events import CapabilityRegistry, EventBus, NormalizedEvent
 from daemon.state_engine import LayeredStateResolver
@@ -87,6 +88,7 @@ class TheThingDaemon:
         )
         self.agy_health = self.caps.register_collector("antigravity")
         self.weather = WeatherWatcher()
+        self.background = BackgroundActivityTracker()
 
         self.clients: Set[ServerConnection] = set()
         self.last_payload_json: str = ""
@@ -186,6 +188,7 @@ class TheThingDaemon:
             },
             "layers": p["layers"],
             "weather": p["weather"],
+            "bg": p["background"],
             "temp": int(round(p["telemetry"]["cpu_temp_c"])) if p["telemetry"]["cpu_temp_c"] is not None else None,
         }
         return json.dumps(slim, sort_keys=True, separators=(",", ":"))
@@ -197,8 +200,9 @@ class TheThingDaemon:
                 log.info("Reloaded config.yaml")
                 self._sync_config_to_watchers()
 
-            # Reconcile ADB every 12 ticks (instant sync also happens on USB udev events)
-            if self.cfg.adb_auto_reverse and adb_tick % 12 == 0:
+            # Reconcile ADB every 12 ticks, or every 3 ticks while no phone is connected
+            adb_interval = 12 if self.clients else 3
+            if self.cfg.adb_auto_reverse and adb_tick % adb_interval == 0:
                 await self.adb.sync_once()
             adb_tick += 1
 
@@ -216,6 +220,7 @@ class TheThingDaemon:
                 self._last_battery_ts = now
                 self.power.poll_sysfs(self.snap)
 
+            self.power.apply_to(self.snap)
             self.connectivity.apply_to(self.snap)
             self.hardware.apply_to(self.snap)
             self.audio.apply_to(self.snap)
@@ -246,6 +251,7 @@ class TheThingDaemon:
             notif_ttl = float(self.cfg.data.get("notifications", {}).get("bubble_ttl_sec", 10.0))
             notif = self.notifs.get_active(ttl_sec=notif_ttl)
             weather = await self.weather.get()
+            background = self.background.update(self.snap, self.fs_watcher.partial_downloads())
 
             payload = self.resolver.build_payload(
                 self.cfg,
@@ -256,6 +262,7 @@ class TheThingDaemon:
                 self.bus,
                 weather,
                 adb_devices=len(self.adb.connected_devices),
+                background=background,
             )
 
             if self._sim_override and time.time() < self._sim_until:

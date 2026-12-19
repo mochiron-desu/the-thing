@@ -24,7 +24,11 @@ class PowerAndSessionWatcher:
         self._sys_bus = None
         self._last_plugged: Optional[bool] = None
         self._last_full_notified = False
+        self.system_suspending: bool = False
         self._battery_path = self._find_battery_sysfs()
+
+    def apply_to(self, snap: TelemetrySnapshot) -> None:
+        snap.system_suspending = self.system_suspending
 
     @staticmethod
     def _find_battery_sysfs() -> Optional[Path]:
@@ -143,6 +147,7 @@ class PowerAndSessionWatcher:
                     mgr = obj.get_interface("org.freedesktop.login1.Manager")
 
                     def on_sleep(start: bool) -> None:
+                        self.system_suspending = bool(start)
                         ev_type = "system.suspend" if start else "system.resume"
                         self.bus.emit(
                             NormalizedEvent(

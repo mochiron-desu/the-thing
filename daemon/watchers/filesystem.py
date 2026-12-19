@@ -70,6 +70,13 @@ class FilesystemWatcher:
             pass
         return out
 
+    def partial_downloads(self) -> List[str]:
+        """In-progress download files currently present in the watched dirs."""
+        out: List[str] = []
+        for snap in self._snapshots.values():
+            out.extend(n for n in snap if n.endswith((".crdownload", ".part", ".download")))
+        return out
+
     async def _loop(self) -> None:
         # Initial baseline without firing events
         for d in self.watch_dirs:

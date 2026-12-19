@@ -113,6 +113,13 @@ fun drawCharacter(
         return
     }
 
+    // Smooth inhale -> hold -> relax cycle for Pose.STRETCH
+    val stretchAmt = if (rig.pose == Pose.STRETCH) {
+        (sin(t * 1.8f) * 0.7f + 0.55f).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
     // Procedural vertical bob, squash & stretch
     val bob = when (rig.pose) {
         Pose.WALK -> -abs(sin(rig.walkPhase)) * 1.4f
@@ -121,15 +128,16 @@ fun drawCharacter(
         Pose.MUSIC -> -abs(sin(t * 5.2f)) * 1.3f
         Pose.APPROVAL -> -abs(sin(t * 7.5f)) * 2.0f
         Pose.HAPPY -> -abs(sin(t * 9f)) * 2.5f
-        Pose.STRETCH -> -1.2f
+        Pose.STRETCH -> -stretchAmt * 0.7f
         else -> sin(t * 2.6f) * 0.45f
     }
 
-    val stretchX = if (rig.pose == Pose.STRETCH) 1.0f else 0f
-    val stretchY = if (rig.pose == Pose.STRETCH) 1.2f else 0f
+    // Preserve volume: taller & slightly narrower when stretching, never bloated both ways
+    val stretchX = -stretchAmt * 0.55f
+    val stretchY = stretchAmt * 1.6f
 
-    val bodyY = groundY - 5.5f + bob - stretchY * 0.5f
-    val headY = bodyY - 5.8f - stretchY * 0.5f
+    val bodyY = groundY - 5.5f + bob - stretchY * 0.45f
+    val headY = bodyY - 5.8f - stretchY * 0.55f
 
     // --- LEGS ---
     val stride = if (rig.pose == Pose.WALK) sin(rig.walkPhase) * 2.4f else 0f
@@ -173,11 +181,30 @@ fun drawCharacter(
             buf.set((cx + 4f).roundToInt(), (bodyY - 1 + typR).roundToInt(), body)
         }
         Pose.STRETCH -> {
-            // Arms raised high!
-            buf.line((cx - 4).roundToInt(), (bodyY - 1).roundToInt(), (cx - 7).roundToInt(), (headY - 4).roundToInt(), outline)
-            buf.line((cx + 4).roundToInt(), (bodyY - 1).roundToInt(), (cx + 7).roundToInt(), (headY - 4).roundToInt(), outline)
-            buf.set((cx - 7).roundToInt(), (headY - 4).roundToInt(), body)
-            buf.set((cx + 7).roundToInt(), (headY - 4).roundToInt(), body)
+            // Chunky stubby arms smoothly reaching up & outward outside the head/ears
+            val reach = stretchAmt
+            val wiggle = if (reach > 0.7f) sin(t * 12f) * 0.5f else 0f
+            val shY = (bodyY - 1.2f).roundToInt()
+            val handX = (6.6f + reach * 1.6f + wiggle).roundToInt()
+            val handY = (bodyY - 1.5f - reach * 8.5f).roundToInt()
+
+            // Left arm (2px chunky rounded capsule + body fill)
+            val lx0 = (cx - 4.8f).roundToInt()
+            val lx1 = (cx - handX).roundToInt()
+            buf.line(lx0, shY, lx1, handY, outline)
+            buf.line(lx0, shY - 1, lx1, handY - 1, outline)
+            buf.line(lx0, shY, lx1, handY - 1, body)
+            buf.rect(lx1 - 1, handY - 1, 2, 2, outline)
+            buf.set(lx1, handY - 1, body)
+
+            // Right arm
+            val rx0 = (cx + 4.8f).roundToInt()
+            val rx1 = (cx + handX).roundToInt()
+            buf.line(rx0, shY, rx1, handY, outline)
+            buf.line(rx0, shY - 1, rx1, handY - 1, outline)
+            buf.line(rx0, shY, rx1, handY - 1, body)
+            buf.rect(rx1, handY - 1, 2, 2, outline)
+            buf.set(rx1, handY - 1, body)
         }
         Pose.APPROVAL -> {
             // Right arm waving an alert flag!
@@ -233,7 +260,12 @@ fun drawCharacter(
             val hy = (t * 4f) % 5f
             buf.glyph((hx - 2).roundToInt(), (headY - 11 - hy).roundToInt(), HEART_GLYPH, c(0xFFFF4D6D), 1f - hy / 5f)
         }
-        rig.isBlinking || rig.pose == Pose.STRETCH -> {
+        rig.pose == Pose.STRETCH && stretchAmt > 0.35f -> {
+            // Satisfied squinted ^ ^ eyes while stretching
+            buf.set(exL - 1, ey, eye); buf.set(exL, ey - 1, eye); buf.set(exL + 1, ey, eye)
+            buf.set(exR - 1, ey, eye); buf.set(exR, ey - 1, eye); buf.set(exR + 1, ey, eye)
+        }
+        rig.isBlinking -> {
             buf.hline(exL - 1, exL + 1, ey, eye)
             buf.hline(exR - 1, exR + 1, ey, eye)
         }

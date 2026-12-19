@@ -39,6 +39,7 @@ class MainActivity : ComponentActivity() {
             keepScreenOn = prefs.getBoolean("keepScreenOn", true),
             oledShift = prefs.getBoolean("oledShift", true),
             showVitals = prefs.getBoolean("showVitals", true),
+            soundAlerts = prefs.getBoolean("soundAlerts", true),
         )
 
         socketClient.start()
@@ -47,6 +48,7 @@ class MainActivity : ComponentActivity() {
             val state by socketClient.state.collectAsState()
             val connection by socketClient.connection.collectAsState()
             var customization by remember { mutableStateOf(initialCustom) }
+            var sleepDimmed by remember { mutableStateOf(false) }
 
             LaunchedEffect(customization.keepScreenOn) {
                 if (customization.keepScreenOn) {
@@ -56,10 +58,21 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            LaunchedEffect(sleepDimmed) {
+                val lp = window.attributes
+                lp.screenBrightness = if (sleepDimmed) {
+                    0.01f
+                } else {
+                    WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                }
+                window.attributes = lp
+            }
+
             ThingScreen(
                 state = state,
                 connection = connection,
                 customization = customization,
+                onSleepDimChanged = { sleepDimmed = it },
                 onUpdateCustomization = { updated ->
                     customization = updated
                     prefs.edit()
@@ -69,6 +82,7 @@ class MainActivity : ComponentActivity() {
                         .putBoolean("keepScreenOn", updated.keepScreenOn)
                         .putBoolean("oledShift", updated.oledShift)
                         .putBoolean("showVitals", updated.showVitals)
+                        .putBoolean("soundAlerts", updated.soundAlerts)
                         .apply()
                 },
                 onSendCommand = { json -> socketClient.sendJson(json) },

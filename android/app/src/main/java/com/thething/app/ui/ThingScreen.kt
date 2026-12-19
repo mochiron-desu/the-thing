@@ -2,6 +2,15 @@ package com.thething.app.ui
 
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.media.AudioManager
+import android.media.RingtoneManager
+import android.media.ToneGenerator
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -42,12 +51,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -72,12 +86,43 @@ fun ThingScreen(
     customization: ThingCustomization,
     onUpdateCustomization: (ThingCustomization) -> Unit,
     onSendCommand: (String) -> Unit,
+    onSleepDimChanged: (Boolean) -> Unit = {},
 ) {
     var showCustomizer by remember { mutableStateOf(false) }
     var shiftTick by remember { mutableIntStateOf(0) }
     var frameTick by remember { mutableIntStateOf(0) }
+    var tapWakeNonce by remember { mutableIntStateOf(0) }
+    var tapWakeActive by remember { mutableStateOf(false) }
 
     val activeState = customization.previewState ?: state.primaryState
+
+    LaunchedEffect(tapWakeNonce) {
+        if (tapWakeNonce > 0) {
+            tapWakeActive = true
+            delay(6_000L)
+            tapWakeActive = false
+        }
+    }
+
+    val isDisconnected = connection != ConnectionStatus.CONNECTED && customization.previewState == null
+    val isUrgentTrigger = activeState in listOf("on_call", "approval_needed", "teams_notif") ||
+        state.notification != null ||
+        state.layers.reaction != null ||
+        state.layers.overlay != "none"
+    val isSleeping = activeState == "sleeping" || state.system.screenLocked || state.layers.base == "sleeping"
+    val hasActiveTrigger = (!isDisconnected && (!isSleeping || isUrgentTrigger)) ||
+        showCustomizer ||
+        tapWakeActive
+    val shouldDimScreen = !hasActiveTrigger
+    val dimAlpha by animateFloatAsState(
+        targetValue = if (shouldDimScreen) 0.88f else 0f,
+        animationSpec = tween(durationMillis = 600),
+        label = "sleepDimAlpha",
+    )
+
+    LaunchedEffect(shouldDimScreen) {
+        onSleepDimChanged(shouldDimScreen)
+    }
     val palette = PixelPalettes.byId(customization.paletteId)
 
     val room = remember { Room(216, 100) }
@@ -114,6 +159,13 @@ fun ThingScreen(
     var currentLayers by remember { mutableStateOf(state.layers) }
     currentLayers = state.layers
 
+    var currentBackground by remember { mutableStateOf(state.background) }
+    currentBackground = if (connection == ConnectionStatus.CONNECTED && customization.previewState == null) {
+        state.background
+    } else {
+        com.thething.app.model.BackgroundInfo()
+    }
+
     // 30fps pixel engine loop
     LaunchedEffect(resolvedTheme) {
         var t = 0f
@@ -140,10 +192,13 @@ fun ThingScreen(
                 dimLights = lyr.environment.dimLights,
                 confetti = lyr.environment.confetti,
                 baseLayer = lyr.base,
+                bgActive = currentBackground.active,
+                bgActivities = currentBackground.activities,
             )
             frameBuf.copyFrom(if (brain.env.lampOn) bakedLit else bakedNight)
             room.drawDynamic(frameBuf, t, brain.env, resolvedTheme)
             drawCharacter(frameBuf, brain.rig, currentPalette, currentAccessory, t)
+            room.drawCarry(frameBuf, brain.rig, brain.env)
 
             bitmap.setPixels(frameBuf.data, 0, room.w, 0, 0, room.w, room.h)
             frameTick++
@@ -184,6 +239,45 @@ fun ThingScreen(
         else -> brain.moodTextFor(activeState, state.moodText, currentMediaPlaying)
     }
 
+    val context = LocalContext.current
+    var lastAlertNotifKey by remember { mutableStateOf<String?>(null) }
+
+    // Sound alert on incoming notification (once per distinct notification)
+    LaunchedEffect(state.notification, connection, customization.soundAlerts) {
+        val n = state.notification
+        if (n == null) {
+            lastAlertNotifKey = null
+            return@LaunchedEffect
+        }
+        val key = "${n.app}|${n.summary}"
+        if (key != lastAlertNotifKey && connection == ConnectionStatus.CONNECTED && customization.soundAlerts) {
+            lastAlertNotifKey = key
+            try {
+                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                RingtoneManager.getRingtone(context, uri)?.play()
+            } catch (_: Exception) {
+                // Ignore if device audio is unavailable
+            }
+        }
+    }
+
+    // Distinct chime repeating every 5s while user input / approval is required
+    LaunchedEffect(activeState, connection, customization.soundAlerts) {
+        val isApproval = activeState == "approval_needed"
+        val canPlay = connection == ConnectionStatus.CONNECTED || customization.previewState == "approval_needed"
+        while (isApproval && canPlay && customization.soundAlerts) {
+            try {
+                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 85)
+                tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 320)
+                delay(400L)
+                tg.release()
+            } catch (_: Exception) {
+                // Ignore if ToneGenerator fails
+            }
+            delay(4_600L)
+        }
+    }
+
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     Box(
@@ -198,6 +292,7 @@ fun ThingScreen(
                 .fillMaxSize()
                 .pointerInput(Unit) {
                     detectTapGestures {
+                        tapWakeNonce++
                         brain.triggerTapHappy()
                     }
                 },
@@ -265,6 +360,15 @@ fun ThingScreen(
             }
 
             if (isLandscape) {
+                if (currentBackground.active) {
+                    ActivityTicker(
+                        background = currentBackground,
+                        accentColor = palette.accent,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(top = 44.dp),
+                    )
+                }
                 if (customization.showVitals && connection == ConnectionStatus.CONNECTED) {
                     VitalsText(
                         state = state,
@@ -297,11 +401,26 @@ fun ThingScreen(
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
+                    if (currentBackground.active) {
+                        ActivityTicker(background = currentBackground, accentColor = palette.accent)
+                    }
                     if (customization.showVitals && connection == ConnectionStatus.CONNECTED) {
                         VitalsText(state = state)
                     }
                 }
             }
+        }
+
+        if (activeState == "approval_needed") {
+            ApprovalBorderGlow(color = badgeColor)
+        }
+
+        if (dimAlpha > 0.005f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = dimAlpha)),
+            )
         }
     }
 
@@ -454,6 +573,100 @@ private fun MediaBar(
             ) {
                 Icon(Icons.Default.SkipNext, null, tint = Color(0xFFCBD5E1), modifier = Modifier.size(16.dp))
             }
+        }
+    }
+}
+
+@Composable
+private fun ApprovalBorderGlow(color: Color) {
+    val transition = rememberInfiniteTransition(label = "approvalGlow")
+    val pulse by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 0.95f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "approvalGlowAlpha",
+    )
+
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val edge = 34.dp.toPx()
+        val strokePx = 3.dp.toPx()
+        val glow = color.copy(alpha = pulse * 0.6f)
+
+        // Top edge
+        drawRect(
+            brush = Brush.verticalGradient(listOf(glow, Color.Transparent), 0f, edge),
+            topLeft = Offset.Zero,
+            size = Size(size.width, edge),
+        )
+        // Bottom edge
+        drawRect(
+            brush = Brush.verticalGradient(listOf(Color.Transparent, glow), size.height - edge, size.height),
+            topLeft = Offset(0f, size.height - edge),
+            size = Size(size.width, edge),
+        )
+        // Left edge
+        drawRect(
+            brush = Brush.horizontalGradient(listOf(glow, Color.Transparent), 0f, edge),
+            topLeft = Offset.Zero,
+            size = Size(edge, size.height),
+        )
+        // Right edge
+        drawRect(
+            brush = Brush.horizontalGradient(listOf(Color.Transparent, glow), size.width - edge, size.width),
+            topLeft = Offset(size.width - edge, 0f),
+            size = Size(edge, size.height),
+        )
+        // Crisp inner perimeter border
+        drawRect(
+            color = color.copy(alpha = pulse),
+            topLeft = Offset(strokePx / 2f, strokePx / 2f),
+            size = Size(size.width - strokePx, size.height - strokePx),
+            style = Stroke(width = strokePx),
+        )
+    }
+}
+
+@Composable
+private fun ActivityTicker(
+    background: com.thething.app.model.BackgroundInfo,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0x990A0D14))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = "IN THE BACKGROUND",
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 9.sp,
+            color = accentColor,
+        )
+        background.activities.take(4).forEach { act ->
+            val icon = when (act.kind) {
+                "download" -> "↓"
+                "upload" -> "↑"
+                "cpu" -> "⚙"
+                "updating" -> "⟳"
+                "disk" -> "▤"
+                "charging" -> "⚡"
+                else -> "•"
+            }
+            Text(
+                text = "$icon ${act.label}",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                color = Color(0xFFE2E8F0),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

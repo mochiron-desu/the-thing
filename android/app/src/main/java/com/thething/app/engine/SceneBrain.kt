@@ -1,5 +1,6 @@
 package com.thething.app.engine
 
+import com.thething.app.model.BgActivity
 import kotlin.math.abs
 import kotlin.math.sin
 
@@ -28,6 +29,18 @@ class SceneBrain(private val room: Room) {
     private var hopEndX = 0f
     private var hopEndY = 0f
 
+    // Background-activity showcase (idle + user away): rotates through what the laptop is doing
+    private var bgIndex = 0
+    private var bgTimer = 0f
+    private var goingToWindow = true
+    private var carryDwell = 0f
+    var currentBgLabel: String? = null
+        private set
+
+    /** Laptop-floor spots used by the download/upload carry loop. */
+    private val pileDropX get() = room.pileX + 9f
+    private val chargerSpotX = 76f
+
     fun triggerTapHappy() {
         tapHappyTimer = 1.6f
     }
@@ -47,8 +60,33 @@ class SceneBrain(private val room: Room) {
         dimLights: Boolean = false,
         confetti: Boolean = false,
         baseLayer: String = "idle",
+        bgActive: Boolean = false,
+        bgActivities: List<BgActivity> = emptyList(),
     ) {
         if (tapHappyTimer > 0f) tapHappyTimer -= dt
+
+        // Pick which background activity to act out (rotate every 20s when several are running)
+        val showBg = activeState == "idle" && bgActive && bgActivities.isNotEmpty()
+        val bg: BgActivity? = if (showBg) {
+            bgTimer += dt
+            if (bgTimer >= 20f) {
+                bgTimer = 0f
+                bgIndex++
+            }
+            bgActivities[bgIndex % bgActivities.size]
+        } else {
+            bgTimer = 0f
+            null
+        }
+        val bgKind = bg?.kind
+        if (bgKind != env.bgKind) {
+            goingToWindow = bgKind == "download" // downloads start by fetching, uploads by picking up from the pile
+            carryDwell = 0f
+            env.carrying = false
+        }
+        env.bgKind = bgKind
+        env.bgIntensity = bg?.intensity ?: 0f
+        currentBgLabel = bg?.label
 
         // Occasional shooting star in the balcony window (when clear)
         if (env.shootingStar >= 0f) {
@@ -103,8 +141,15 @@ class SceneBrain(private val room: Room) {
             "on_call" -> ScreenMode.CALL
             "media" -> ScreenMode.MUSIC
             "overheated" -> ScreenMode.HOT
-            else -> if (baseLayer in listOf("coding", "terminal", "build_running", "testing")) ScreenMode.CODE else ScreenMode.IDLE
+            else -> when (bgKind) {
+                "cpu" -> ScreenMode.BG_CPU
+                "disk" -> ScreenMode.BG_DISK
+                "updating" -> ScreenMode.BG_UPDATE
+                "download", "upload" -> ScreenMode.BG_NET
+                else -> if (baseLayer in listOf("coding", "terminal", "build_running", "testing")) ScreenMode.CODE else ScreenMode.IDLE
+            }
         }
+        if (bgKind != null) env.bgPhase += dt * (0.6f + env.bgIntensity * 2.4f)
         if (activeState == "working" || activeState == "approval_needed" || baseLayer in listOf("coding", "build_running", "testing")) {
             val mult = if (activeState == "approval_needed") 0.4f else codeSpeed.coerceIn(0.4f, 3.5f)
             env.codeScroll += dt * 2.2f * mult
@@ -120,7 +165,7 @@ class SceneBrain(private val room: Room) {
             "on_call" -> Triple(room.chairX, room.chairSeatY, Pose.CALL)
             "sleeping" -> Triple(room.beanCX, room.beanSeatY, Pose.SLEEP)
             "overheated" -> Triple(room.floorByChairX, room.floorY, Pose.HOT)
-            else -> when (currentIdleBehavior % 5) {
+            else -> if (bgKind != null) bgTarget(bgKind) else when (currentIdleBehavior % 5) {
                 1 -> Triple(room.chaiX, room.deskSurfaceY, Pose.CHAI)
                 2 -> Triple(room.floorByChairX, room.floorY, Pose.STRETCH)
                 3 -> Triple(room.windowSpotX, room.floorY, Pose.WINDOW)
@@ -173,6 +218,7 @@ class SceneBrain(private val room: Room) {
             rig.x = targetX
             rig.y = targetY
             rig.pose = if (tapHappyTimer > 0f) Pose.HAPPY else arrivalPose
+            if (bgKind == "download" || bgKind == "upload") onCarryArrival(bgKind, dt)
             if (arrivalPose == Pose.WINDOW) {
                 rig.facing = 1
                 rig.lookOffset = 1
@@ -183,6 +229,33 @@ class SceneBrain(private val room: Room) {
                 rig.lookOffset = 0
             }
         }
+    }
+
+    private fun bgTarget(kind: String): Triple<Float, Float, Pose> = when (kind) {
+        // Downloads: fetch boxes from the balcony and stack them by the desk. Uploads: the reverse.
+        "download", "upload" -> {
+            if (goingToWindow) Triple(room.windowSpotX - 4f, room.floorY, Pose.IDLE)
+            else Triple(pileDropX, room.floorY, Pose.IDLE)
+        }
+        "charging" -> Triple(chargerSpotX, room.deskSurfaceY, Pose.IDLE)
+        else -> Triple(room.workX, room.deskSurfaceY, Pose.WORK) // cpu / disk / updating: babysit the laptop
+    }
+
+    private fun onCarryArrival(kind: String, dt: Float) {
+        carryDwell += dt
+        if (carryDwell < 0.7f) return
+        carryDwell = 0f
+        val atPile = !goingToWindow
+        if (kind == "download") {
+            // window: pick up a box; pile: drop it on the stack
+            env.carrying = !atPile
+            if (atPile) env.boxPile = if (env.boxPile >= 5) 2 else env.boxPile + 1
+        } else {
+            // pile: grab a box; window: send it off
+            env.carrying = atPile
+            if (atPile) env.boxPile = (env.boxPile - 1).coerceAtLeast(1)
+        }
+        goingToWindow = atPile
     }
 
     private fun walkToward(targetX: Float, dt: Float) {
@@ -202,7 +275,8 @@ class SceneBrain(private val room: Room) {
     fun moodTextFor(activeState: String, liveMood: String, isMediaPlaying: Boolean = false): String {
         val base = when {
             tapHappyTimer > 0f -> "Hehe! Ready when you are!"
-            rig.pose == Pose.WALK || rig.pose == Pose.HOP -> "Walking over..."
+            rig.pose == Pose.WALK || rig.pose == Pose.HOP -> currentBgLabel ?: "Walking over..."
+            currentBgLabel != null -> currentBgLabel!!
             activeState == "idle" -> when (currentIdleBehavior % 5) {
                 1 -> "Sipping warm chai at the desk..."
                 2 -> "*big stretch*"

@@ -5,6 +5,8 @@ import time
 import unittest
 from pathlib import Path
 
+from daemon.adb_bridge import AdbBridge
+from daemon.background import BackgroundActivityTracker
 from daemon.config import ConfigStore
 from daemon.events import CapabilityRegistry, EventBus, NormalizedEvent
 from daemon.state_engine import LayeredStateResolver
@@ -96,6 +98,84 @@ class TestHostCollectors(unittest.TestCase):
         caps = asyncio.run(reg.probe())
         self.assertIn("psi", caps)
         self.assertTrue(caps["psi"])
+
+
+class TestBackgroundActivity(unittest.TestCase):
+    def _tracker(self) -> BackgroundActivityTracker:
+        tr = BackgroundActivityTracker()
+        tr._proc_ts = float("inf")  # skip real process scans
+        return tr
+
+    def test_detects_and_holds_activities(self) -> None:
+        tr = self._tracker()
+        snap = TelemetrySnapshot(net_rx_kbps=3000.0, disk_write_kbps=9000.0, cpu_percent=10.0)
+        acts = tr.update(snap, ["ubuntu.iso.part"], now=100.0)
+        kinds = [a["kind"] for a in acts]
+        self.assertEqual(kinds, ["download", "disk"])
+        self.assertIn("ubuntu.iso", str(acts[0]["label"]))
+
+        # Traffic dips briefly: still shown inside the hold window, gone after it
+        quiet = TelemetrySnapshot()
+        self.assertEqual(len(tr.update(quiet, [], now=105.0)), 2)
+        self.assertEqual(tr.update(quiet, [], now=120.0), [])
+
+    def test_updater_process_beats_generic_cpu(self) -> None:
+        tr = self._tracker()
+        tr.top_process = ("packagekitd", 30.0)
+        acts = tr.update(TelemetrySnapshot(cpu_percent=60.0), now=1.0)
+        self.assertEqual(acts[0]["kind"], "updating")
+        self.assertNotIn("cpu", [a["kind"] for a in acts])
+
+    def test_showcase_only_when_idle_and_user_away(self) -> None:
+        cfg = ConfigStore(Path("/nonexistent/config.yaml"))
+        bg = [{"kind": "download", "label": "Downloading 2.0 MB/s", "intensity": 0.4}]
+
+        def build(**snap_kw: object) -> dict:
+            return LayeredStateResolver().build_payload(
+                cfg=cfg, agy=AntigravityStatus(), media=MediaStatus(), notif=None,
+                snap=TelemetrySnapshot(**snap_kw), bus=EventBus(), background=bg,
+            )
+
+        away = build(user_idle=True)
+        self.assertTrue(away["background"]["active"])
+        self.assertEqual(away["mood_text"], "Downloading 2.0 MB/s")
+        self.assertFalse(build(user_idle=False)["background"]["active"])
+        self.assertFalse(build(user_idle=True, screen_locked=True)["background"]["active"])
+
+
+class TestAdbBridge(unittest.TestCase):
+    def test_restores_dropped_reverse_without_relaunching(self) -> None:
+        bridge = AdbBridge(port=27190, auto_launch=True)
+        calls: list[tuple[str, ...]] = []
+        reverse_active = False
+
+        async def fake_run(*args: str) -> tuple[int, str]:
+            nonlocal reverse_active
+            calls.append(args)
+            if args == ("devices",):
+                return 0, "List of devices attached\nABC123\tdevice\n"
+            if args == ("-s", "ABC123", "reverse", "--list"):
+                return 0, "UsbFfs tcp:27190 tcp:27190\n" if reverse_active else ""
+            if args == ("-s", "ABC123", "reverse", "tcp:27190", "tcp:27190"):
+                reverse_active = True
+                return 0, ""
+            if args[:4] == ("-s", "ABC123", "shell", "am"):
+                return 0, "Starting: Intent"
+            return 1, "unexpected"
+
+        bridge._run_adb = fake_run  # type: ignore[method-assign]
+
+        # First sync: sets reverse and auto-launches
+        asyncio.run(bridge.sync_once())
+        self.assertEqual(bridge.connected_devices, ["ABC123"])
+        self.assertEqual(sum(1 for c in calls if len(c) >= 4 and c[3] == "am"), 1)
+
+        # Simulate laptop sleep/resume dropping reverse rule while device stays in `adb devices`
+        reverse_active = False
+        calls.clear()
+        asyncio.run(bridge.sync_once())
+        self.assertIn(("-s", "ABC123", "reverse", "tcp:27190", "tcp:27190"), calls)
+        self.assertEqual(sum(1 for c in calls if len(c) >= 4 and c[3] == "am"), 0)
 
 
 if __name__ == "__main__":

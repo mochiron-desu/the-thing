@@ -11,7 +11,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-enum class ScreenMode { OFF, IDLE, CODE, APPROVAL, CALL, MUSIC, HOT }
+enum class ScreenMode { OFF, IDLE, CODE, APPROVAL, CALL, MUSIC, HOT, BG_CPU, BG_DISK, BG_UPDATE, BG_NET }
 
 class RoomEnv {
     var lampOn = true
@@ -30,6 +30,13 @@ class RoomEnv {
     var routerOk = true
     var heatShimmer = false
     var confetti = false
+
+    // Background-activity showcase
+    var bgKind: String? = null
+    var bgIntensity = 0f
+    var bgPhase = 0f
+    var carrying = false
+    var boxPile = 2
 }
 
 /**
@@ -63,6 +70,7 @@ class Room(val w: Int, val h: Int) {
     val guitarSpotX = 34f
     val windowSpotX = 189f
     val readX = 136f
+    val pileX = 96
 
     private val lampX = 90f
     private val lampY = 27f
@@ -461,6 +469,75 @@ class Room(val w: Int, val h: Int) {
         drawPhone(f, t, env)
         if (env.mugOnDesk) drawMug(f)
         drawTelemetryEffects(f, t, env)
+        drawBackgroundActivity(f, t, env)
+    }
+
+    // ----- Background-activity showcase (idle + user away) -----
+    private val BOLT_GLYPH = arrayOf(
+        ".#",
+        "#.",
+        "##",
+        ".#",
+        "#.",
+    )
+
+    private fun drawBox(f: PixelBuffer, x: Int, y: Int) {
+        f.rect(x, y, 6, 4, c(0xFF9C6B3C))
+        f.hline(x, x + 5, y, c(0xFFC28E58))
+        f.vline(x + 2, y, y + 3, c(0xFFE3C07A)) // tape
+        f.set(x + 5, y + 3, c(0xFF6E4726))
+    }
+
+    private fun drawBackgroundActivity(f: PixelBuffer, t: Float, env: RoomEnv) {
+        val kind = env.bgKind ?: return
+        val inten = env.bgIntensity.coerceIn(0f, 1f)
+        when (kind) {
+            "download", "upload" -> {
+                for (i in 0 until env.boxPile) drawBox(f, pileX, floorY.toInt() - 4 * (i + 1))
+                // Data packets streaming in from (or out to) the balcony
+                val col = if (kind == "download") c(0xFF38BDF8) else c(0xFFFB923C)
+                val n = 3 + (inten * 5).toInt()
+                for (i in 0 until n) {
+                    val p = ((env.bgPhase * 0.5f + i / n.toFloat()) % 1f)
+                    val prog = if (kind == "download") p else 1f - p
+                    val x = (gapX0 + 4 - prog * 30f).roundToInt()
+                    val y = 30 + (hash(i * 31) % 26)
+                    f.blend(x, y, col, 1f - prog * 0.7f)
+                    f.blend(x + 1, y, col, 0.4f * (1f - prog))
+                }
+            }
+            "cpu", "updating" -> {
+                // Fan spinning on the closed Legion; faster with load
+                val fx = 111; val fy = 53
+                val frame = ((t * (4f + inten * 14f)).toInt()) % 2
+                val fan = c(0xFF94A3B8)
+                f.set(fx, fy, c(0xFF475569))
+                if (frame == 0) { f.set(fx - 1, fy, fan); f.set(fx + 1, fy, fan); f.set(fx, fy - 1, fan); f.set(fx, fy + 1, fan) }
+                else { f.set(fx - 1, fy - 1, fan); f.set(fx + 1, fy + 1, fan); f.set(fx + 1, fy - 1, fan); f.set(fx - 1, fy + 1, fan) }
+                if (inten > 0.5f) {
+                    for (k in 0..2) {
+                        val wy = fy - 3 - ((t * 5f + k * 2f) % 6f).toInt()
+                        f.blend(fx - 2 + k * 2 + (sin(t * 4f + k) * 1f).roundToInt(), wy, c(0xFFFB923C), 0.45f)
+                    }
+                }
+            }
+            "disk" -> {
+                // Activity LED flickering on the laptop base
+                val on = hash((t * (10f + inten * 20f)).toInt()) % 3 != 0
+                f.set(59, 48, if (on) c(0xFFFBBF24) else c(0xFF5A4508))
+            }
+            "charging" -> {
+                val rise = (t * 4f) % 10f
+                f.glyph(71, 50 - rise.toInt(), BOLT_GLYPH, c(0xFFFACC15), 1f - rise / 10f)
+                f.set(73, 57, if ((t % 1.2f) < 0.8f) c(0xFF4ADE80) else c(0xFF166534))
+            }
+        }
+    }
+
+    /** Props held by The Thing; drawn after the character so they sit on top. */
+    fun drawCarry(f: PixelBuffer, rig: CharacterRig, env: RoomEnv) {
+        if (!env.carrying || env.bgKind == null) return
+        drawBox(f, (rig.x - 3f).roundToInt(), (rig.y - 22f).roundToInt())
     }
 
     private fun drawTelemetryEffects(f: PixelBuffer, t: Float, env: RoomEnv) {
@@ -696,6 +773,63 @@ class Room(val w: Int, val h: Int) {
                 f.rect(x0 + 2, y0 + 3, sw - 4, 2, c(0xFF4A1A1A)); f.rect(x0 + 2, y0 + 3, sw - 5, 2, c(0xFFEF4444))
                 f.vline(x0 + 9, y0 + 6, y0 + 8, c(0xFFFBBF24)); f.set(x0 + 9, y0 + 9, c(0xFFFBBF24))
                 glow = c(0xFFEF4444); glowA = 0.2f
+            }
+            ScreenMode.BG_CPU -> {
+                // Live-ish per-core load bars
+                f.rect(x0, y0, sw, sh, c(0xFF0B111C))
+                val inten = env.bgIntensity.coerceIn(0.15f, 1f)
+                for (i in 0 until 9) {
+                    val hg = ((sh - 2) * inten * (0.55f + 0.45f * abs(sin(t * 3.3f + i * 1.7f)))).toInt().coerceAtLeast(1)
+                    val col = lerpColor(c(0xFF4ADE80), c(0xFFEF4444), hg / (sh - 2f))
+                    f.vline(x0 + 1 + i * 2, y0 + sh - 1 - hg, y0 + sh - 2, col)
+                }
+                glow = c(0xFF3E9E6E)
+            }
+            ScreenMode.BG_DISK -> {
+                // Blocks being written, defrag style
+                f.rect(x0, y0, sw, sh, c(0xFF0B111C))
+                val filled = ((env.bgPhase * 6f) % 33f).toInt()
+                for (k in 0 until 32) {
+                    val bx = x0 + 1 + (k % 8) * 2 + (k % 8) / 4
+                    val by = y0 + 2 + (k / 8) * 2
+                    val col = when {
+                        k == filled -> WHITE
+                        k < filled -> c(0xFF38BDF8)
+                        else -> c(0xFF1E293B)
+                    }
+                    f.set(bx, by, col)
+                }
+                glow = c(0xFF3B82F6)
+            }
+            ScreenMode.BG_UPDATE -> {
+                f.rect(x0, y0, sw, sh, c(0xFF101626))
+                // Spinning gear (rotating dot ring)
+                val gx = x0 + 4; val gy = y0 + 4
+                for (k in 0 until 6) {
+                    val a = k * PI / 3 + env.bgPhase * 2.0
+                    f.set((gx + cos(a) * 2.2).roundToInt(), (gy + sin(a) * 2.2).roundToInt(), if (k == 0) WHITE else c(0xFF94A3B8))
+                }
+                f.hline(x0 + 9, x0 + 16, y0 + 3, c(0xFFCBD5E1)); f.hline(x0 + 9, x0 + 13, y0 + 5, c(0xFF64748B))
+                val p = (env.bgPhase * 0.15f) % 1f
+                f.rect(x0 + 2, y0 + 8, sw - 4, 2, c(0xFF1E293B))
+                f.rect(x0 + 2, y0 + 8, ((sw - 4) * p).toInt().coerceAtLeast(1), 2, c(0xFFF59E0B))
+                glow = c(0xFFF59E0B); glowA = 0.14f
+            }
+            ScreenMode.BG_NET -> {
+                val down = env.bgKind != "upload"
+                val col = if (down) c(0xFF38BDF8) else c(0xFFFB923C)
+                f.rect(x0, y0, sw, sh, c(0xFF0B111C))
+                // Animated arrow
+                val off = ((env.bgPhase * 3f) % 4f).toInt() * (if (down) 1 else -1)
+                val ax = x0 + 4; val ay = y0 + 4 + off
+                f.vline(ax, ay - 2, ay + 2, col)
+                if (down) { f.set(ax - 1, ay + 1, col); f.set(ax + 1, ay + 1, col) }
+                else { f.set(ax - 1, ay - 1, col); f.set(ax + 1, ay - 1, col) }
+                val p = (env.bgPhase * 0.12f) % 1f
+                f.rect(x0 + 8, y0 + 4, 9, 2, c(0xFF1E293B))
+                f.rect(x0 + 8, y0 + 4, (9 * p).toInt().coerceAtLeast(1), 2, col)
+                f.hline(x0 + 8, x0 + 14, y0 + 8, c(0xFF475569))
+                glow = col; glowA = 0.15f
             }
         }
         if (glowA > 0f) {
