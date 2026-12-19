@@ -28,17 +28,52 @@ function corsHeaders(origin, env) {
   if (origin && origin === env.ALLOWED_ORIGIN) {
     headers["Access-Control-Allow-Origin"] = origin;
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
-    headers["Access-Control-Allow-Headers"] = "Content-Type";
+    headers["Access-Control-Allow-Headers"] = "Content-Type, X-Thing-Passcode";
     headers["Access-Control-Max-Age"] = "86400";
   }
   return headers;
+}
+
+function timingSafeEqualStr(a, b) {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  if (ab.byteLength !== bb.byteLength) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.byteLength; i++) {
+    diff |= ab[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+function resolvePasscodeAlias(passcode, env) {
+  if (typeof passcode !== "string" || !passcode || !env.PASSCODES_JSON) {
+    return null;
+  }
+  let map;
+  try {
+    map = JSON.parse(env.PASSCODES_JSON);
+  } catch {
+    return null;
+  }
+  if (!map || typeof map !== "object") return null;
+  let matchedAlias = null;
+  for (const [code, alias] of Object.entries(map)) {
+    if (timingSafeEqualStr(passcode, String(code))) {
+      matchedAlias = String(alias || "");
+    }
+  }
+  return matchedAlias;
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const origin = request.headers.get("Origin");
-    const isPublicApi = url.pathname === "/health" || url.pathname === "/api/v1/alert";
+    const isPublicApi =
+      url.pathname === "/health" ||
+      url.pathname === "/api/v1/alert" ||
+      url.pathname === "/api/v1/verify";
     const cors = corsHeaders(origin, env);
 
     // Restrict browser access to your GitHub Pages origin.
@@ -61,7 +96,19 @@ export default {
       return withHeaders(response, cors);
     }
 
+    if (url.pathname === "/api/v1/verify" && request.method === "POST") {
+      const alias = resolvePasscodeAlias(request.headers.get("X-Thing-Passcode") || "", env);
+      if (!alias) {
+        return withHeaders(jsonResponse({ error: "invalid_passcode" }, 401), cors);
+      }
+      return withHeaders(jsonResponse({ ok: true, alias }, 200), cors);
+    }
+
     if (url.pathname === "/api/v1/alert" && request.method === "POST") {
+      const alias = resolvePasscodeAlias(request.headers.get("X-Thing-Passcode") || "", env);
+      if (!alias) {
+        return withHeaders(jsonResponse({ error: "invalid_passcode" }, 401), cors);
+      }
       const contentType = (request.headers.get("Content-Type") || "")
         .split(";")[0]
         .trim()
@@ -86,6 +133,8 @@ export default {
       if (payload === null || typeof payload !== "object" || Array.isArray(payload)) {
         return withHeaders(jsonResponse({ error: "json_object_required" }, 400), cors);
       }
+
+      payload.alias = alias;
 
       const clientIp = request.headers.get("CF-Connecting-IP");
       if (!clientIp) {
