@@ -81,6 +81,57 @@
     .dot.wait { background: var(--amber); }
     .dot.err { background: var(--red); }
 
+    .hidden { display: none !important; }
+
+    .pass-input {
+      width: 100%;
+      min-height: 52px;
+      padding: 12px 16px;
+      border-radius: 14px;
+      border: 1px solid var(--border);
+      background: #0b1120;
+      color: var(--text);
+      font-family: inherit;
+      font-size: 18px;
+      letter-spacing: 0.28em;
+      text-align: center;
+      margin-bottom: 12px;
+    }
+    .unlock-btn {
+      width: 100%;
+      min-height: 52px;
+      padding: 14px;
+      border: 1px solid #38bdf8;
+      border-radius: 14px;
+      background: linear-gradient(180deg, #0284c7 0%, #0369a1 100%);
+      color: #fff;
+      font-family: inherit;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    .unlock-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .alias-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 14px;
+    }
+    .lock-link {
+      background: none;
+      border: none;
+      color: #38bdf8;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 4px 6px;
+    }
+
     .led-preview {
       background: #090507;
       border: 2px solid #2b3242;
@@ -178,19 +229,38 @@
       </div>
     </div>
 
-    <div class="subtitle">
-      Tap below to flash the LED sign and play a brief chime on Suraj's desk companion.
-    </div>
+    <section id="authGate">
+      <div class="subtitle">
+        Enter your passcode to access the desk alert button.
+      </div>
+      <input
+        id="passInput"
+        class="pass-input"
+        type="password"
+        inputmode="numeric"
+        maxlength="12"
+        placeholder="••••"
+        autocomplete="current-password"
+      />
+      <button id="unlockBtn" class="unlock-btn" type="button">Unlock</button>
+    </section>
 
-    <div id="ledPreview" class="led-preview">ALERT!</div>
+    <section id="controlView" class="hidden">
+      <div class="alias-bar">
+        <span id="aliasText">Signed in</span>
+        <button id="lockBtn" class="lock-link" type="button">Lock</button>
+      </div>
 
-    <button id="alertBtn" class="alert-btn" type="button">Send Alert</button>
+      <div id="ledPreview" class="led-preview">ALERT!</div>
 
-    <div class="section-label">Quick messages</div>
-    <div class="presets">
-      <button class="chip" type="button" data-msg="DRINK WATER" data-kind="ping">Drink Water</button>
-      <button class="chip" type="button" data-msg="CHECK PC" data-kind="alert">Check Laptop</button>
-    </div>
+      <button id="alertBtn" class="alert-btn" type="button">Send Alert</button>
+
+      <div class="section-label">Quick messages</div>
+      <div class="presets">
+        <button class="chip" type="button" data-msg="DRINK WATER" data-kind="ping">Drink Water</button>
+        <button class="chip" type="button" data-msg="CHECK PC" data-kind="alert">Check Laptop</button>
+      </div>
+    </section>
 
     <div id="feedback" class="feedback"></div>
   </main>
@@ -198,7 +268,10 @@
   <script>
     (function () {
       const STORAGE_KEY = "the_thing_alert_api";
+      const PASS_KEY = "the_thing_passcode";
+      const ALIAS_KEY = "the_thing_alias";
       const COOLDOWN_KEY = "the_thing_cooldown_until";
+
       const params = new URLSearchParams(window.location.search);
       const paramApi = params.get("api");
       if (paramApi && /^https?:\/\//i.test(paramApi)) {
@@ -210,6 +283,12 @@
         : "https://web-trigger-relay.the-thing-site.workers.dev";
       const apiBase = (localStorage.getItem(STORAGE_KEY) || defaultApi).replace(/\/+$/, "");
 
+      const authGate = document.getElementById("authGate");
+      const controlView = document.getElementById("controlView");
+      const passInput = document.getElementById("passInput");
+      const unlockBtn = document.getElementById("unlockBtn");
+      const lockBtn = document.getElementById("lockBtn");
+      const aliasText = document.getElementById("aliasText");
       const healthDot = document.getElementById("healthDot");
       const healthLabel = document.getElementById("healthLabel");
       const ledPreview = document.getElementById("ledPreview");
@@ -217,12 +296,32 @@
       const presetBtns = Array.from(document.querySelectorAll(".chip"));
       const feedback = document.getElementById("feedback");
 
+      let passcode = localStorage.getItem(PASS_KEY) || "";
+      let alias = localStorage.getItem(ALIAS_KEY) || "";
       let cooldownUntil = Number(localStorage.getItem(COOLDOWN_KEY) || "0");
       let countdownTimer = null;
 
       function setFeedback(text, cls) {
         feedback.textContent = text;
         feedback.className = "feedback" + (cls ? " " + cls : "");
+      }
+
+      function showUnlocked(userAlias) {
+        alias = userAlias;
+        aliasText.textContent = "Signed in as " + userAlias;
+        authGate.classList.add("hidden");
+        controlView.classList.remove("hidden");
+      }
+
+      function lockOut(msg) {
+        passcode = "";
+        alias = "";
+        localStorage.removeItem(PASS_KEY);
+        localStorage.removeItem(ALIAS_KEY);
+        passInput.value = "";
+        controlView.classList.add("hidden");
+        authGate.classList.remove("hidden");
+        if (msg) setFeedback(msg, "err");
       }
 
       function setButtonsDisabled(disabled) {
@@ -278,6 +377,37 @@
         }
       }
 
+      async function verifyPasscode() {
+        const candidate = passInput.value.trim();
+        if (!candidate) {
+          setFeedback("Please enter a passcode.", "err");
+          return;
+        }
+        unlockBtn.disabled = true;
+        setFeedback("Checking...", "");
+        try {
+          const res = await fetch(apiBase + "/api/v1/verify", {
+            method: "POST",
+            mode: "cors",
+            headers: { "X-Thing-Passcode": candidate }
+          });
+          if (res.ok) {
+            const data = await res.json();
+            passcode = candidate;
+            localStorage.setItem(PASS_KEY, passcode);
+            localStorage.setItem(ALIAS_KEY, data.alias || "Guest");
+            setFeedback("", "");
+            showUnlocked(data.alias || "Guest");
+          } else {
+            setFeedback("Incorrect passcode.", "err");
+          }
+        } catch (_) {
+          setFeedback("Connection issue. Please try again.", "err");
+        } finally {
+          unlockBtn.disabled = false;
+        }
+      }
+
       async function sendTrigger(message, kind) {
         if (Date.now() < cooldownUntil) {
           updateCooldownUi();
@@ -293,13 +423,18 @@
           const res = await fetch(apiBase + "/api/v1/alert", {
             method: "POST",
             mode: "cors",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              "X-Thing-Passcode": passcode
+            },
             body: JSON.stringify({ kind: kind, message: message, ttl_sec: 14 })
           });
 
           if (res.ok) {
             startCooldown(60);
             setFeedback("Alert sent to Suraj's desk!", "ok");
+          } else if (res.status === 401) {
+            lockOut("Session expired. Please enter passcode again.");
           } else if (res.status === 429) {
             const errData = await res.json().catch(function () { return {}; });
             const waitSec = Number(errData.retryAfterSeconds) || 60;
@@ -315,6 +450,15 @@
         }
       }
 
+      unlockBtn.addEventListener("click", verifyPasscode);
+      passInput.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") verifyPasscode();
+      });
+      lockBtn.addEventListener("click", function () {
+        lockOut("");
+        setFeedback("Locked.", "");
+      });
+
       alertBtn.addEventListener("click", function () {
         sendTrigger("ALERT!", "alert");
       });
@@ -327,6 +471,9 @@
         });
       });
 
+      if (passcode && alias) {
+        showUnlocked(alias);
+      }
       if (cooldownUntil > Date.now()) {
         updateCooldownUi();
         countdownTimer = setInterval(updateCooldownUi, 500);

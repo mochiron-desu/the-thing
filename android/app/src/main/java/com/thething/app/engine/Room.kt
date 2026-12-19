@@ -202,9 +202,9 @@ class Room(val w: Int, val h: Int) {
         val rise = sunriseMin.coerceIn(240, 540)
         val set = sunsetMin.coerceIn(900, 1290)
         val noon = ((rise + set) / 2).coerceIn(rise + 90, set - 90)
-        val lateCut = 1380 // 23:00 local time: only desk lamp indoors + fairy lights outside
-        val eveningMid = (set + 50).coerceAtMost(lateCut - 45)
-        val preLate = (lateCut - 35).coerceAtLeast(eveningMid + 10)
+        val lateCut = 1380 // 23:00 local time: room lights off, only desk lamp + fairy lights
+        val eveningMid = (set + 45).coerceAtMost(lateCut - 20)
+        val preLate = (lateCut - 10).coerceAtLeast(eveningMid + 5)
 
         return listOf(
             // Late night (00:00 .. pre-dawn): desk lamp only indoors, dark room + stars/fairy lights outside
@@ -215,12 +215,12 @@ class Room(val w: Int, val h: Int) {
             TimeKeyframe(rise + 75,  c(0xFF6D6258), c(0xFF5389C8), c(0xFFFBE0B4), c(0xFF7B859A), 0.98f, 0.82f, 0.56f, c(0xFFFFD58A), 0.15f, 0.00f, false),
             // Afternoon / Solar noon
             TimeKeyframe(noon,       c(0xFF726B62), c(0xFF5D93CF), c(0xFFC2DDF2), c(0xFF8C95A8), 1.02f, 0.88f, 0.36f, c(0xFFDCEBFF), 0.09f, 0.00f, false),
-            // Sunset anchored to local sunsetMin
+            // Sunset anchored to local sunsetMin: room lights + desk lamp on
             TimeKeyframe(set - 55,   c(0xFF695D58), c(0xFF4F78B8), c(0xFFF6C28E), c(0xFF686E82), 0.94f, 0.78f, 0.68f, c(0xFFFFC17A), 0.13f, 0.05f, false),
-            TimeKeyframe(set,        c(0xFF523D46), c(0xFF2E2252), c(0xFFE88754), c(0xFF1D1830), 0.80f, 0.60f, 1.08f, c(0xFFFF9452), 0.16f, 0.35f, true),
-            TimeKeyframe(eveningMid, c(0xFF3A3544), c(0xFF070C20), c(0xFF1E244D), c(0xFF0A0E20), 0.60f, 0.42f, 1.24f, c(0xFF6A88D8), 0.09f, 0.88f, true),
-            // Transition into 23:00 desk-lamp-only mode
-            TimeKeyframe(preLate,    c(0xFF34303E), c(0xFF050819), c(0xFF161C40), c(0xFF080C1B), 0.44f, 0.30f, 1.35f, c(0xFF6A88D8), 0.04f, 0.96f, true),
+            TimeKeyframe(set,        c(0xFF523D46), c(0xFF2E2252), c(0xFFE88754), c(0xFF1D1830), 0.92f, 0.65f, 0.95f, c(0xFFFF9452), 0.14f, 0.35f, true),
+            TimeKeyframe(eveningMid, c(0xFF463D4A), c(0xFF070C20), c(0xFF1E244D), c(0xFF0A0E20), 0.92f, 0.52f, 0.98f, c(0xFFFFD9A8), 0.06f, 0.88f, true),
+            // Room lights stay on until 22:50, then dim to desk-lamp-only at 23:00
+            TimeKeyframe(preLate,    c(0xFF463D4A), c(0xFF050819), c(0xFF161C40), c(0xFF080C1B), 0.90f, 0.44f, 1.02f, c(0xFFFFD9A8), 0.04f, 0.96f, true),
             TimeKeyframe(lateCut,    c(0xFF312D3B), c(0xFF030614), c(0xFF101738), c(0xFF070A18), 0.28f, 0.18f, 1.45f, c(0xFF6A88D8), 0.00f, 1.00f, true),
         ).sortedBy { it.minute }
     }

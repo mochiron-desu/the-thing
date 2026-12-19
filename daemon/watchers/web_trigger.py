@@ -284,6 +284,9 @@ class WebTriggerServer:
 
         default_msg = "ALERT!" if kind == "alert" else "PING!"
         msg = sanitize_led_message(data.get("message"), default_msg)
+        alias = sanitize_led_message(data.get("alias"), "")[:8]
+        if alias:
+            msg = f"{alias}: {msg}"[:24]
         ttl_raw = data.get("ttl_sec", self.default_ttl_sec)
         try:
             ttl = max(3.0, min(30.0, float(ttl_raw)))
