@@ -92,8 +92,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "host": "127.0.0.1",
         "port": 27191,
         "default_ttl_sec": 14.0,
-        "per_ip_limit": 2,
-        "per_ip_window_sec": 30.0,
+        "per_ip_limit": 1,
+        "per_ip_window_sec": 60.0,
         "global_cooldown_sec": 6.0,
         "allowed_origins": [
             "https://mochiron-desu.github.io",

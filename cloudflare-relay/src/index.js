@@ -183,7 +183,7 @@ export class AlertRelay extends DurableObject {
         now - 86400000
       );
 
-      // Two requests per 30-second fixed window per IP.
+      // One request per 60-second fixed window per IP.
       const existing = this.sql
         .exec(
           `SELECT window_started_at, request_count
@@ -192,11 +192,11 @@ export class AlertRelay extends DurableObject {
         )
         .toArray()[0];
 
-      if (existing && now - existing.window_started_at < 30000) {
-        if (existing.request_count >= 2) {
+      if (existing && now - existing.window_started_at < 60000) {
+        if (existing.request_count >= 1) {
           const retryAfter = Math.max(
             1,
-            Math.ceil((30000 - (now - existing.window_started_at)) / 1000)
+            Math.ceil((60000 - (now - existing.window_started_at)) / 1000)
           );
           return jsonResponse(
             { error: "rate_limited", retryAfterSeconds: retryAfter },

@@ -44,8 +44,8 @@ class WebTriggerServer:
         port: int = 27191,
         allowed_origins: Optional[List[str]] = None,
         default_ttl_sec: float = 14.0,
-        per_ip_limit: int = 2,
-        per_ip_window_sec: float = 30.0,
+        per_ip_limit: int = 1,
+        per_ip_window_sec: float = 60.0,
         global_cooldown_sec: float = 6.0,
         shared_secret: Optional[str] = None,
     ) -> None:
