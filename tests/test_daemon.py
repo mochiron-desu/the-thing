@@ -7,6 +7,10 @@ from pathlib import Path
 
 from daemon.adb_bridge import AdbBridge
 from daemon.background import BackgroundActivityTracker
+from daemon.recap import AwayRecapTracker
+from daemon.watchers.connector import ConnectorWatcher
+from daemon.watchers.hydration import HydrationScheduler
+from daemon.watchers.web_trigger import WebTriggerServer
 from daemon.config import ConfigStore
 from daemon.events import CapabilityRegistry, EventBus, NormalizedEvent
 from daemon.state_engine import LayeredStateResolver
@@ -143,6 +147,132 @@ class TestBackgroundActivity(unittest.TestCase):
         self.assertFalse(build(user_idle=True, screen_locked=True)["background"]["active"])
 
 
+class TestHydrationScheduler(unittest.TestCase):
+    def test_scheduled_slot_holds_while_locked_and_dismisses(self) -> None:
+        import datetime as dt
+
+        bus = EventBus()
+        sched = HydrationScheduler(bus, schedule=["09:30", "11:00", "14:00"], reminder_ttl_sec=60.0)
+        # Boot at 10:55 (09:30 is >15m ago so skipped, 11:00 is upcoming)
+        t0 = dt.datetime(2026, 12, 19, 10, 55)
+        self.assertIsNone(sched.poll(TelemetrySnapshot(), now=1000.0, local_dt=t0))
+
+        # 11:00 arrives while laptop is locked -> queued, does not interrupt lock
+        t1 = dt.datetime(2026, 12, 19, 11, 0)
+        self.assertIsNone(sched.poll(TelemetrySnapshot(screen_locked=True), now=1300.0, local_dt=t1))
+
+        # Laptop unlocks at 11:04 -> fires water reminder!
+        t2 = dt.datetime(2026, 12, 19, 11, 4)
+        rem = sched.poll(TelemetrySnapshot(screen_locked=False), now=1540.0, local_dt=t2)
+        self.assertIsNotNone(rem)
+        assert rem is not None
+        self.assertEqual(rem.slot, "11:00")
+        self.assertIn("2/3", rem.mood_text)
+
+        # User dismisses from phone
+        sched.dismiss(drank=True)
+        self.assertIsNone(sched.poll(TelemetrySnapshot(), now=1545.0, local_dt=t2))
+        st = sched.status(now=1545.0, local_dt=t2)
+        self.assertEqual(st["completed_today"], 2)
+        self.assertEqual(st["next_slot"], "14:00")
+        self.assertFalse(st["active"])
+
+
+class TestAwayRecap(unittest.TestCase):
+    def test_recap_deduplicates_prioritizes_and_excludes_sensitive_events(self) -> None:
+        bus = EventBus()
+        tracker = AwayRecapTracker(bus, ttl_sec=10.0)
+
+        # User active -> nothing collected
+        bus.emit(NormalizedEvent("build.succeeded", "build", {"tool": "gradle"}, ts=10.0))
+        self.assertFalse(tracker.poll(user_idle=False, now=11.0)["active"])
+
+        # User goes idle
+        self.assertFalse(tracker.poll(user_idle=True, now=100.0)["active"])
+
+        # Emit duplicate agent completions, download with sensitive filename, node blip, and notification (ignored)
+        bus.emit(NormalizedEvent("agent.completed", "antigravity", {"session": "abc", "prompt": "secret"}, ts=110.0))
+        bus.emit(NormalizedEvent("agent.completed", "antigravity", {"session": "def"}, ts=120.0))
+        bus.emit(NormalizedEvent("fs.download_complete", "filesystem", {"name": "secret-tax-return.pdf"}, ts=130.0))
+        bus.emit(NormalizedEvent("node.offline", "connector", {"node": "windows"}, ts=140.0))
+        bus.emit(NormalizedEvent("node.online", "connector", {"node": "windows"}, ts=150.0))
+        bus.emit(NormalizedEvent("notif.received", "notifications", {"app": "Teams", "summary": "Private DM"}, ts=155.0))
+        bus.emit(NormalizedEvent("build.failed", "build", {"tool": "./gradlew --secret-token=xyz"}, ts=160.0))
+
+        # User moves mouse on lock screen -> holds until unlocked
+        self.assertFalse(tracker.poll(user_idle=False, screen_locked=True, now=170.0)["active"])
+
+        # User unlocks -> recap delivered!
+        recap = tracker.poll(user_idle=False, screen_locked=False, now=172.0)
+        self.assertTrue(recap["active"])
+        self.assertEqual(recap["away_sec"], 72)
+        labels = [it["label"] for it in recap["items"]]
+        # Build failure prioritized first, command args stripped
+        self.assertEqual(labels[0], "Build failed (gradlew)")
+        self.assertIn("Antigravity finished 2 tasks", labels)
+        self.assertIn("Mesh node windows blipped and reconnected", labels)
+        self.assertIn("Download completed", labels)
+        # Sensitive strings & notifications must never leak
+        joined = " ".join(labels) + " " + str(recap["summary"])
+        self.assertNotIn("secret", joined)
+        self.assertNotIn("Private DM", joined)
+
+        # Auto-expires after ttl_sec
+        self.assertTrue(tracker.poll(user_idle=False, now=178.0)["active"])
+        self.assertFalse(tracker.poll(user_idle=False, now=183.0)["active"])
+
+    def test_recap_quiet_welcome_back_and_manual_dismiss(self) -> None:
+        bus = EventBus()
+        tracker = AwayRecapTracker(bus, ttl_sec=12.0)
+        tracker.poll(user_idle=True, now=50.0)
+        recap = tracker.poll(user_idle=False, now=95.0)
+        self.assertTrue(recap["active"])
+        self.assertEqual(recap["items"], [])
+        self.assertIn("Welcome back", str(recap["summary"]))
+        tracker.dismiss()
+        self.assertFalse(tracker.poll(user_idle=False, now=96.0)["active"])
+
+
+class TestConnectorWatcher(unittest.TestCase):
+    def test_emits_online_offline_and_failover(self) -> None:
+        bus = EventBus()
+        w = ConnectorWatcher(bus)
+        w._apply_payload(
+            {
+                "ok": True,
+                "active_node": "linux",
+                "nodes": [
+                    {"name": "linux", "os": "linux", "online": True, "is_telegram_main": False, "cpu_percent": 3.0},
+                    {"name": "windows", "os": "windows", "online": True, "is_telegram_main": True, "cpu_percent": 8.0},
+                ],
+            }
+        )
+        self.assertTrue(w.available)
+        self.assertEqual(len(w.nodes), 2)
+        self.assertEqual(len(bus.events), 0)  # no events on initial baseline
+
+        # Windows goes offline & Linux becomes Telegram Main
+        w._apply_payload(
+            {
+                "ok": True,
+                "active_node": "linux",
+                "nodes": [
+                    {"name": "linux", "os": "linux", "online": True, "is_telegram_main": True, "cpu_percent": 5.0},
+                    {"name": "windows", "os": "windows", "online": False, "is_telegram_main": False},
+                ],
+            }
+        )
+        ev_types = {e.type for e in bus.events}
+        self.assertIn("node.offline", ev_types)
+        self.assertIn("node.failover", ev_types)
+        snap = w.snapshot(enabled=True)
+        self.assertEqual(snap["health"], "degraded")
+        self.assertEqual(snap["online_count"], 1)
+        self.assertEqual(snap["total_count"], 2)
+        self.assertIsNotNone(snap["nodes"][0]["last_heartbeat_ts"])
+        self.assertEqual(w.snapshot(enabled=False)["health"], "disabled")
+
+
 class TestAdbBridge(unittest.TestCase):
     def test_restores_dropped_reverse_without_relaunching(self) -> None:
         bridge = AdbBridge(port=27190, auto_launch=True)
@@ -176,6 +306,98 @@ class TestAdbBridge(unittest.TestCase):
         asyncio.run(bridge.sync_once())
         self.assertIn(("-s", "ABC123", "reverse", "tcp:27190", "tcp:27190"), calls)
         self.assertEqual(sum(1 for c in calls if len(c) >= 4 and c[3] == "am"), 0)
+
+
+class TestWebTriggerServer(unittest.TestCase):
+    def test_security_sanitization_rate_limit_and_led_state(self) -> None:
+        bus = EventBus()
+        srv = WebTriggerServer(bus, per_ip_limit=2, per_ip_window_sec=30.0, global_cooldown_sec=2.0)
+
+        # Health endpoint exposes no sensitive info
+        st, hdrs, body = srv.process_http_request("GET", "/health", {"origin": "https://mochiron-desu.github.io"}, b"")
+        self.assertEqual(st, 200)
+        self.assertEqual(body, '{"ok": true}')
+        self.assertEqual(hdrs.get("Access-Control-Allow-Origin"), "https://mochiron-desu.github.io")
+
+        # Unknown routes return 404
+        st404, _, _ = srv.process_http_request("GET", "/etc/passwd", {}, b"")
+        self.assertEqual(st404, 404)
+
+        # Oversized body rejected
+        st413, _, _ = srv.process_http_request(
+            "POST", "/api/v1/alert", {"content-type": "application/json"}, b"x" * 2000
+        )
+        self.assertEqual(st413, 413)
+
+        # Valid POST sanitizes HTML/control chars & triggers LED alert
+        st200, _, _ = srv.process_http_request(
+            "POST",
+            "/api/v1/alert",
+            {"content-type": "application/json", "cf-connecting-ip": "1.2.3.4"},
+            b'{"kind":"alert","message":"<script>Alert!</script>"}',
+            now=100.0,
+        )
+        self.assertEqual(st200, 200)
+        led = srv.led_board_state(TelemetrySnapshot(), AntigravityStatus(), MediaStatus(), now=101.0)
+        self.assertEqual(led["mode"], "alert")
+        self.assertEqual(led["text"], "SCRIPTALERT!/SCRIPT")
+        self.assertTrue(led["buzzer"])
+
+        # Call active suppresses audible buzzer while keeping visual alert
+        led_call = srv.led_board_state(TelemetrySnapshot(mic_active=True), AntigravityStatus(), MediaStatus(), now=101.0)
+        self.assertEqual(led_call["mode"], "alert")
+        self.assertFalse(led_call["buzzer"])
+
+        # Duplicate X-Relay-Delivery-ID is deduplicated cleanly with 200
+        st_dup, _, dup_body = srv.process_http_request(
+            "POST",
+            "/api/v1/alert",
+            {
+                "content-type": "application/json",
+                "x-forwarded-for": "203.0.113.10",
+                "x-relay-delivery-id": "delivery-1",
+            },
+            b'{"kind":"alert","message":"ONCE"}',
+            peer_ip="127.0.0.1",
+            now=110.0,
+        )
+        self.assertEqual(st_dup, 200)
+        st_dup2, _, dup_body2 = srv.process_http_request(
+            "POST",
+            "/api/v1/alert",
+            {
+                "content-type": "application/json",
+                "x-forwarded-for": "203.0.113.10",
+                "x-relay-delivery-id": "delivery-1",
+            },
+            b'{"kind":"alert","message":"ONCE"}',
+            peer_ip="127.0.0.1",
+            now=111.0,
+        )
+        self.assertEqual(st_dup2, 200)
+        self.assertIn("deduplicated", dup_body2)
+
+        # Untrusted non-loopback peer cannot spoof X-Forwarded-For
+        self.assertEqual(
+            srv._resolve_client_ip({"x-forwarded-for": "203.0.113.99"}, "198.51.100.5"),
+            "198.51.100.5",
+        )
+
+        # Global cooldown + per-IP limit enforce 429
+        st429, _, _ = srv.process_http_request(
+            "POST",
+            "/api/v1/alert",
+            {"content-type": "application/json", "cf-connecting-ip": "1.2.3.4"},
+            b'{"kind":"alert"}',
+            now=101.5,
+        )
+        self.assertEqual(st429, 429)
+
+        # Dismiss restores ambient info mode
+        srv.dismiss_alert()
+        led_after = srv.led_board_state(TelemetrySnapshot(cpu_percent=42.0), AntigravityStatus(), MediaStatus(), now=102.0)
+        self.assertEqual(led_after["mode"], "info")
+        self.assertEqual(led_after["text"], "CPU 42%")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 package com.thething.app.engine
 
+import com.thething.app.model.ConnectorNode
 import java.util.Calendar
 import kotlin.math.PI
 import kotlin.math.abs
@@ -11,10 +12,65 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-enum class ScreenMode { OFF, IDLE, CODE, APPROVAL, CALL, MUSIC, HOT, BG_CPU, BG_DISK, BG_UPDATE, BG_NET }
+enum class ScreenMode { OFF, IDLE, CODE, APPROVAL, WATER, CALL, MUSIC, HOT, BG_CPU, BG_DISK, BG_UPDATE, BG_NET }
+
+enum class DayPeriod { MORNING, AFTERNOON, EVENING, NIGHT }
+
+enum class RoomProp {
+    MESH_MONITOR,
+    LAPTOP,
+    PHONE_STAND,
+    WATER_BOTTLE,
+    CHAI_MUG,
+    GUITAR,
+    DESK_LAMP,
+    DESK_TOY,
+    LED_BOARD,
+}
+
+private data class TimeKeyframe(
+    val minute: Int,
+    val wall: Int,
+    val skyTop: Int,
+    val skyBot: Int,
+    val building: Int,
+    val ambientLit: Float,
+    val ambientUnlit: Float,
+    val lampWeight: Float,
+    val balconyCol: Int,
+    val balconyStrength: Float,
+    val starAlpha: Float,
+    val cityLights: Boolean,
+)
+
+private data class TimeLighting(
+    val wall: Int,
+    val skyTop: Int,
+    val skyBot: Int,
+    val building: Int,
+    val ambientLit: Float,
+    val ambientUnlit: Float,
+    val lampWeight: Float,
+    val balconyCol: Int,
+    val balconyStrength: Float,
+    val starAlpha: Float,
+    val fairyGlow: Float,
+    val cityLights: Boolean,
+)
+
+private val CONFETTI_COLS = intArrayOf(
+    c(0xFFFACC15), // royal gold
+    c(0xFF4ADE80), // emerald
+    c(0xFF38BDF8), // cyan
+    c(0xFFF472B6), // magenta
+    c(0xFFFB923C), // tangerine
+    c(0xFFC084FC), // violet
+    c(0xFFFFFFFF), // diamond sparkle
+)
 
 class RoomEnv {
     var lampOn = true
+    var lampOverride: Boolean? = null // null = automatic, true/false = user toggled
     var screen = ScreenMode.IDLE
     var codeScroll = 0f
     var phoneAlert = false
@@ -31,12 +87,26 @@ class RoomEnv {
     var heatShimmer = false
     var confetti = false
 
+    // Prop interaction visual feedback
+    var activePropFlash: RoomProp? = null
+    var propFlashTimer = 0f
+    var toyBounceTimer = 0f
+    var guitarStrumTimer = 0f
+
     // Background-activity showcase
     var bgKind: String? = null
     var bgIntensity = 0f
     var bgPhase = 0f
     var carrying = false
     var boxPile = 2
+
+    // Telegram-Antigravity-Connector peer mesh nodes
+    var connectorAvailable = false
+    var connectorNodes: List<ConnectorNode> = emptyList()
+
+    // Hanging LED ticker board below AC
+    var ledMode: String = "info"
+    var ledText: String = "CHILL"
 }
 
 /**
@@ -53,7 +123,7 @@ class Room(val w: Int, val h: Int) {
     val deskX0 = 18
     val deskX1 = 118
     val deskSurfaceY = 58f
-    val chairX = 130f
+    val chairX = 131f
     val chairSeatY = 75f
     val floorByChairX = 143f
     val deskEdgeX = 112f
@@ -64,68 +134,240 @@ class Room(val w: Int, val h: Int) {
     val gapX0 = 182
     val gapX1 = 196
 
-    val workX = 68f
-    val phoneSpotX = 38f
-    val chaiX = 94f
+    val workX = 67.5f
+    val phoneSpotX = 37f
+    val bottleSpotX = 32f
+    val meshSpotX = 70f
+    val chaiX = 131f
     val guitarSpotX = 34f
     val windowSpotX = 189f
-    val readX = 136f
+    val readX = 137f
     val pileX = 96
 
-    private val lampX = 90f
-    private val lampY = 27f
+    private val lampX = 89f
+    private val lampY = 25f
 
     val scrX = 41; val scrY = 35; val scrW = 19; val scrH = 11
+    val monX = 74; val monY = 28; val monW = 28; val monH = 20
+    val monScrX = 75; val monScrY = 29; val monScrW = 26; val monScrH = 16
     val phScrX = 25; val phScrY = 49; val phScrW = 4; val phScrH = 7
-    val mugX = 86; val mugY = 54
+    val mugX = 95; val mugY = 54
     private val clockX = 54; private val clockY = 15
+    private val ledX = 109; private val ledY = 17; private val ledW = 29; private val ledH = 9
 
     private val stars = listOf(
         3 to 12, 9 to 15, 6 to 21, 12 to 25, 2 to 30, 10 to 33, 5 to 37,
     )
 
-    // ----- Theme -----
-    fun resolveTheme(theme: String): String = if (theme == "auto") {
-        val hr = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
-        when (hr) {
-            in 5..7 -> "dawn"
-            in 8..16 -> "day"
-            in 17..19 -> "sunset"
+    // ----- Theme & Location-Aware Time-of-Day Evolution -----
+    fun currentMinuteOfDay(): Int {
+        val cal = Calendar.getInstance()
+        return cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+    }
+
+    fun dayPeriodFor(
+        minuteOfDay: Int = currentMinuteOfDay(),
+        sunriseMin: Int = 390,
+        sunsetMin: Int = 1095,
+    ): DayPeriod {
+        val m = ((minuteOfDay % 1440) + 1440) % 1440
+        val rise = sunriseMin.coerceIn(240, 540)
+        val set = sunsetMin.coerceIn(900, 1290)
+        return when {
+            m in (rise - 45) until (rise + 120) -> DayPeriod.MORNING
+            m in (rise + 120) until (set - 65) -> DayPeriod.AFTERNOON
+            m in (set - 65) until (set + 55) -> DayPeriod.EVENING
+            else -> DayPeriod.NIGHT
+        }
+    }
+
+    fun resolveTheme(
+        theme: String,
+        minuteOfDay: Int = currentMinuteOfDay(),
+        sunriseMin: Int = 390,
+        sunsetMin: Int = 1095,
+    ): String = if (theme == "auto") {
+        val m = ((minuteOfDay % 1440) + 1440) % 1440
+        val rise = sunriseMin.coerceIn(240, 540)
+        val set = sunsetMin.coerceIn(900, 1290)
+        when {
+            m in (rise - 45) until (rise + 35) -> "dawn"
+            m in (rise + 35) until (set - 55) -> "day"
+            m in (set - 55) until (set + 45) -> "sunset"
             else -> "night"
         }
     } else theme
 
-    private fun wallColor(theme: String) = when (theme) {
-        "day" -> c(0xFF6E665C)
-        "dawn" -> c(0xFF5D505C)
-        "sunset" -> c(0xFF4C3B45)
-        "cyber" -> c(0xFF21253A)
-        else -> c(0xFF3A3542)
+    private fun buildKeyframes(sunriseMin: Int, sunsetMin: Int): List<TimeKeyframe> {
+        val rise = sunriseMin.coerceIn(240, 540)
+        val set = sunsetMin.coerceIn(900, 1290)
+        val noon = ((rise + set) / 2).coerceIn(rise + 90, set - 90)
+        val lateCut = 1380 // 23:00 local time: only desk lamp indoors + fairy lights outside
+        val eveningMid = (set + 50).coerceAtMost(lateCut - 45)
+        val preLate = (lateCut - 35).coerceAtLeast(eveningMid + 10)
+
+        return listOf(
+            // Late night (00:00 .. pre-dawn): desk lamp only indoors, dark room + stars/fairy lights outside
+            TimeKeyframe(0,          c(0xFF312D3B), c(0xFF030614), c(0xFF101738), c(0xFF070A18), 0.28f, 0.18f, 1.45f, c(0xFF6A88D8), 0.00f, 1.00f, true),
+            TimeKeyframe(rise - 55,  c(0xFF34303E), c(0xFF05081A), c(0xFF161D42), c(0xFF090D1E), 0.32f, 0.22f, 1.35f, c(0xFF6A88D8), 0.03f, 0.92f, true),
+            // Dawn / Sunrise anchored to local sunriseMin
+            TimeKeyframe(rise,       c(0xFF5D505C), c(0xFF3D3B73), c(0xFFF2A58C), c(0xFF231F3A), 0.82f, 0.64f, 0.84f, c(0xFFFFB978), 0.16f, 0.30f, true),
+            TimeKeyframe(rise + 75,  c(0xFF6D6258), c(0xFF5389C8), c(0xFFFBE0B4), c(0xFF7B859A), 0.98f, 0.82f, 0.56f, c(0xFFFFD58A), 0.15f, 0.00f, false),
+            // Afternoon / Solar noon
+            TimeKeyframe(noon,       c(0xFF726B62), c(0xFF5D93CF), c(0xFFC2DDF2), c(0xFF8C95A8), 1.02f, 0.88f, 0.36f, c(0xFFDCEBFF), 0.09f, 0.00f, false),
+            // Sunset anchored to local sunsetMin
+            TimeKeyframe(set - 55,   c(0xFF695D58), c(0xFF4F78B8), c(0xFFF6C28E), c(0xFF686E82), 0.94f, 0.78f, 0.68f, c(0xFFFFC17A), 0.13f, 0.05f, false),
+            TimeKeyframe(set,        c(0xFF523D46), c(0xFF2E2252), c(0xFFE88754), c(0xFF1D1830), 0.80f, 0.60f, 1.08f, c(0xFFFF9452), 0.16f, 0.35f, true),
+            TimeKeyframe(eveningMid, c(0xFF3A3544), c(0xFF070C20), c(0xFF1E244D), c(0xFF0A0E20), 0.60f, 0.42f, 1.24f, c(0xFF6A88D8), 0.09f, 0.88f, true),
+            // Transition into 23:00 desk-lamp-only mode
+            TimeKeyframe(preLate,    c(0xFF34303E), c(0xFF050819), c(0xFF161C40), c(0xFF080C1B), 0.44f, 0.30f, 1.35f, c(0xFF6A88D8), 0.04f, 0.96f, true),
+            TimeKeyframe(lateCut,    c(0xFF312D3B), c(0xFF030614), c(0xFF101738), c(0xFF070A18), 0.28f, 0.18f, 1.45f, c(0xFF6A88D8), 0.00f, 1.00f, true),
+        ).sortedBy { it.minute }
+    }
+
+    private fun computeLighting(
+        theme: String,
+        minuteOfDay: Int,
+        weather: String,
+        sunriseMin: Int = 390,
+        sunsetMin: Int = 1095,
+    ): TimeLighting {
+        val m = ((minuteOfDay % 1440) + 1440) % 1440
+        val isLateNight = m >= 1380 || m < (sunriseMin.coerceIn(240, 540) - 55)
+
+        val base = if (theme != "auto") {
+            when (theme) {
+                "day" -> TimeLighting(c(0xFF70685E), c(0xFF5D93CF), c(0xFFB9D7EE), c(0xFF8C95A8), 1.02f, 0.88f, 0.38f, c(0xFFDCEBFF), 0.09f, 0f, 0.12f, false)
+                "dawn" -> TimeLighting(c(0xFF62555E), c(0xFF3D3B73), c(0xFFF2A58C), c(0xFF28223E), 0.86f, 0.68f, 0.80f, c(0xFFFFC285), 0.15f, 0.25f, 0.55f, true)
+                "sunset" -> TimeLighting(c(0xFF503C46), c(0xFF2E2252), c(0xFFE58A5C), c(0xFF1A162B), 0.80f, 0.60f, 1.08f, c(0xFFFF9452), 0.16f, 0.35f, 0.85f, true)
+                "cyber" -> TimeLighting(c(0xFF21253A), c(0xFF080420), c(0xFF3A1460), c(0xFF0A081E), 0.62f, 0.44f, 1.25f, c(0xFFA855F7), 0.08f, 0.85f, 1.0f, true)
+                else -> if (isLateNight) {
+                    TimeLighting(c(0xFF312D3B), c(0xFF030614), c(0xFF101738), c(0xFF070A18), 0.28f, 0.18f, 1.45f, c(0xFF6A88D8), 0.00f, 1.0f, 1.0f, true)
+                } else {
+                    TimeLighting(c(0xFF383341), c(0xFF050919), c(0xFF1A2046), c(0xFF0A0E20), 0.58f, 0.40f, 1.24f, c(0xFF6A88D8), 0.08f, 0.95f, 1.0f, true)
+                }
+            }
+        } else {
+            val frames = buildKeyframes(sunriseMin, sunsetMin)
+            var k0 = frames.last()
+            var k1 = frames.first()
+            var span = (1440 - k0.minute) + k1.minute
+            var elapsed = if (m >= k0.minute) m - k0.minute else (1440 - k0.minute) + m
+
+            for (i in 0 until frames.size - 1) {
+                val a = frames[i]
+                val b = frames[i + 1]
+                if (m in a.minute..b.minute) {
+                    k0 = a
+                    k1 = b
+                    span = (b.minute - a.minute).coerceAtLeast(1)
+                    elapsed = m - a.minute
+                    break
+                }
+            }
+            val u = (elapsed.toFloat() / span.toFloat()).coerceIn(0f, 1f)
+            val s = u * u * (3f - 2f * u)
+            val starA = k0.starAlpha + (k1.starAlpha - k0.starAlpha) * s
+            val fairy = (0.10f + starA * 0.90f).coerceIn(0.10f, 1.0f)
+            TimeLighting(
+                wall = lerpColor(k0.wall, k1.wall, s),
+                skyTop = lerpColor(k0.skyTop, k1.skyTop, s),
+                skyBot = lerpColor(k0.skyBot, k1.skyBot, s),
+                building = lerpColor(k0.building, k1.building, s),
+                ambientLit = k0.ambientLit + (k1.ambientLit - k0.ambientLit) * s,
+                ambientUnlit = k0.ambientUnlit + (k1.ambientUnlit - k0.ambientUnlit) * s,
+                lampWeight = k0.lampWeight + (k1.lampWeight - k0.lampWeight) * s,
+                balconyCol = lerpColor(k0.balconyCol, k1.balconyCol, s),
+                balconyStrength = k0.balconyStrength + (k1.balconyStrength - k0.balconyStrength) * s,
+                starAlpha = starA,
+                fairyGlow = if (m >= sunsetMin.coerceIn(900, 1290) - 20 || m < sunriseMin.coerceIn(240, 540)) max(0.75f, fairy) else fairy,
+                cityLights = if (s < 0.5f) k0.cityLights else k1.cityLights,
+            )
+        }
+
+        // Subtle overcast/rain atmospheric softening
+        val overcast = when (weather) {
+            "storm" -> 0.42f
+            "rain" -> 0.30f
+            "fog", "cloudy" -> 0.18f
+            "snow" -> 0.15f
+            else -> 0f
+        }
+        if (overcast <= 0f) return base
+        val slate = c(0xFF475569)
+        return base.copy(
+            wall = lerpColor(base.wall, c(0xFF3F4452), overcast * 0.30f),
+            skyTop = lerpColor(base.skyTop, slate, overcast * 0.5f),
+            skyBot = lerpColor(base.skyBot, c(0xFF64748B), overcast * 0.45f),
+            ambientLit = base.ambientLit * (1f - overcast * 0.10f),
+            ambientUnlit = base.ambientUnlit * (1f - overcast * 0.12f),
+            balconyStrength = base.balconyStrength * (1f - overcast * 0.45f),
+            starAlpha = base.starAlpha * (1f - overcast).coerceAtLeast(0f),
+        )
+    }
+
+    /** Non-overlapping virtual pixel hit-test for interactive physical props in the room. */
+    fun hitTestProp(vx: Float, vy: Float): RoomProp? {
+        val x = vx.toInt()
+        val y = vy.toInt()
+        return when {
+            x in 108..138 && y in 16..26 -> RoomProp.LED_BOARD
+            x in 73..101 && y in 27..52 -> RoomProp.MESH_MONITOR
+            x in 39..62 && y in 32..58 -> RoomProp.LAPTOP
+            x in 24..30 && y in 47..59 -> RoomProp.PHONE_STAND
+            x in 16..23 && y in 42..59 -> RoomProp.WATER_BOTTLE
+            x in 93..101 && y in 53..59 -> RoomProp.CHAI_MUG
+            x in 25..38 && y in 4..44 -> RoomProp.GUITAR
+            (x in 76..106 && y in 19..26) || (x in 102..107 && y in 27..58) -> RoomProp.DESK_LAMP
+            x in 31..36 && y in 52..59 -> RoomProp.DESK_TOY
+            else -> null
+        }
+    }
+
+    fun propCenter(prop: RoomProp): Pair<Float, Float> = when (prop) {
+        RoomProp.LED_BOARD -> 123f to 21f
+        RoomProp.MESH_MONITOR -> 88f to 37f
+        RoomProp.LAPTOP -> 50f to 41f
+        RoomProp.PHONE_STAND -> 27f to 52f
+        RoomProp.WATER_BOTTLE -> 21f to 50f
+        RoomProp.CHAI_MUG -> 96.5f to 55.5f
+        RoomProp.GUITAR -> 33f to 28f
+        RoomProp.DESK_LAMP -> 90f to 24f
+        RoomProp.DESK_TOY -> 33f to 55.5f
     }
 
     // =========================================================
     // BAKE (static layers)
     // =========================================================
-    fun bake(lit: Boolean, theme: String): PixelBuffer {
+    fun bake(
+        lit: Boolean,
+        theme: String,
+        minuteOfDay: Int = currentMinuteOfDay(),
+        weather: String = "clear",
+        sunriseMin: Int? = null,
+        sunsetMin: Int? = null,
+    ): PixelBuffer {
+        val rise = sunriseMin ?: 390
+        val set = sunsetMin ?: 1095
         val b = PixelBuffer(w, h)
-        val wall = wallColor(theme)
-        drawWalls(b, wall)
-        drawMandala(b, wall)
+        val lt = computeLighting(theme, minuteOfDay, weather, rise, set)
+        drawWalls(b, lt.wall)
+        drawMandala(b, lt.wall)
         drawClockFace(b)
         drawAC(b)
         drawShelf(b)
         drawGuitar(b)
-        drawWindowOutside(b, theme)
+        drawWindowOutside(b, lt)
         drawCurtains(b)
-        drawFloor(b, wall)
+        drawFloor(b, lt.wall)
         drawDesk(b)
         drawDeskItems(b)
         drawChair(b)
         drawBeanbag(b)
-        if (lit) applyLamp(b) else applyNight(b)
+        applyEnvironmentLighting(b, lit, lt, minuteOfDay, rise, set)
         // Lamp LED strip drawn after light so it stays crisp
-        b.hline(82, 98, 26, if (lit) c(0xFFFFF4D8) else c(0xFF3A3A44))
-        if (lit) b.hline(84, 96, 27, c(0xFFFFE2A8))
+        b.hline(79, 100, 24, if (lit) c(0xFFFFF4D8) else c(0xFF3A3A44))
+        if (lit) b.hline(81, 98, 25, c(0xFFFFE2A8))
         return b
     }
 
@@ -228,26 +470,18 @@ class Room(val w: Int, val h: Int) {
         b.blendRect(39, 26, 1, 16, BLACK, 0.35f) // wall shadow
     }
 
-    private fun drawWindowOutside(b: PixelBuffer, theme: String) {
-        val (top, bottom) = when (theme) {
-            "day" -> c(0xFF5D93CF) to c(0xFFB9D7EE)
-            "dawn" -> c(0xFF3D3B73) to c(0xFFF2A58C)
-            "sunset" -> c(0xFF2E2252) to c(0xFFE58A5C)
-            "cyber" -> c(0xFF080420) to c(0xFF3A1460)
-            else -> c(0xFF050919) to c(0xFF1A2046)
-        }
+    private fun drawWindowOutside(b: PixelBuffer, lt: TimeLighting) {
         for (y in 10 until seamY) {
             val t = ((y - 10) / 50f).coerceIn(0f, 1f)
-            for (x in gapX0..gapX1) b.set(x, y, lerpColor(top, bottom, t))
+            for (x in gapX0..gapX1) b.set(x, y, lerpColor(lt.skyTop, lt.skyBot, t))
         }
         // distant buildings
-        val bld = if (theme == "day") c(0xFF8C95A8) else c(0xFF0A0E20)
         val heights = intArrayOf(44, 44, 44, 40, 40, 40, 40, 47, 47, 47, 38, 38, 38, 42, 42)
         for (i in 0..(gapX1 - gapX0)) {
             val top0 = heights[i % heights.size]
-            for (y in top0 until 62) b.set(gapX0 + i, y, bld)
+            for (y in top0 until 62) b.set(gapX0 + i, y, lt.building)
         }
-        if (theme != "day") {
+        if (lt.cityLights) {
             for (i in 0..(gapX1 - gapX0)) for (y in 40 until 62 step 3) {
                 if ((i * 7 + y * 13) % 5 == 0 && y > heights[i % heights.size] + 1)
                     b.set(gapX0 + i, y, c(0xFFE8B35A))
@@ -350,9 +584,15 @@ class Room(val w: Int, val h: Int) {
     }
 
     private fun drawDeskItems(b: PixelBuffer) {
-        // world-map mat
-        b.rect(26, 56, 50, 3, c(0xFF1A2030))
-        for (i in 0 until 14) b.set(29 + (i * 37) % 44, 56 + (i * 5) % 3, c(0xFF3A4458))
+        // full-desk world-map mat anchoring laptop + external monitor
+        b.rect(26, 56, 68, 3, c(0xFF1A2030))
+        for (i in 0 until 20) b.set(29 + (i * 37) % 62, 56 + (i * 5) % 3, c(0xFF3A4458))
+        // steel bottle on far-left corner of desk (clear of guitar & phone)
+        b.rect(19, 44, 4, 2, c(0xFF555B66))
+        b.rect(19, 46, 4, 12, c(0xFF9AA3AE))
+        b.vline(20, 47, 56, c(0xFFE3E8EE))
+        b.vline(22, 46, 57, c(0xFF6E7681))
+        b.blendRect(23, 50, 1, 7, BLACK, 0.25f)
         // laptop stand
         b.line(44, 50, 42, 57, c(0xFF3A3F4A)); b.line(57, 50, 59, 57, c(0xFF3A3F4A))
         b.hline(43, 58, 53, c(0xFF2C3038))
@@ -373,31 +613,39 @@ class Room(val w: Int, val h: Int) {
         b.set(57, 55, c(0xFF2A2D33))
         // mouse + pen
         b.rect(61, 56, 3, 2, c(0xFF2A2D35)); b.set(61, 56, c(0xFF4A4E58))
-        b.hline(63, 69, 58, c(0xFF3B6FD8)); b.set(69, 58, WHITE)
+        b.hline(63, 68, 58, c(0xFF3B6FD8)); b.set(68, 58, WHITE)
         // phone stand
-        b.rect(23, 57, 8, 1, c(0xFF22252C))
+        b.rect(24, 57, 7, 1, c(0xFF22252C))
         b.rect(24, 48, 6, 9, c(0xFF101319))
         b.rect(phScrX, phScrY, phScrW, phScrH, c(0xFF0E1320))
-        b.rect(31, 56, 2, 2, c(0xFFF2EEE6)); b.set(31, 55, c(0xFFF2EEE6)); b.set(32, 56, c(0xFFE7A0A8)) // toy
-        // charger brick + cables
-        b.rect(70, 57, 4, 2, c(0xFF2A2A30))
-        b.line(62, 49, 65, 53, c(0xFF1E2027)); b.line(65, 53, 70, 57, c(0xFF1E2027))
-        // steel bottle
-        b.rect(79, 44, 4, 2, c(0xFF555B66))
-        b.rect(79, 46, 4, 12, c(0xFF9AA3AE))
-        b.vline(80, 47, 56, c(0xFFE3E8EE))
-        b.vline(82, 46, 57, c(0xFF6E7681))
-        b.blendRect(83, 50, 1, 8, BLACK, 0.3f)
-        // bar lamp
-        b.rect(98, 57, 7, 1, c(0xFF1C1F26)); b.rect(99, 56, 5, 1, c(0xFF2A2E36))
-        b.vline(101, 28, 55, c(0xFF2C313B)); b.vline(102, 28, 55, c(0xFF4A505C))
-        b.set(101, 27, c(0xFF2C313B)); b.set(100, 26, c(0xFF2C313B))
-        b.rect(80, 24, 21, 2, c(0xFF1C2028))
-        b.hline(80, 100, 24, c(0xFF343A46))
-        // closed Legion
-        b.rect(105, 56, 12, 2, c(0xFF1F222A))
-        b.hline(105, 116, 56, c(0xFF3A3F4A))
-        b.set(110, 56, c(0xFF6C7380))
+        // desk toy is drawn dynamically so it can bounce when booped!
+        // charger brick + display/power cables bridging laptop and external monitor
+        b.rect(69, 57, 4, 2, c(0xFF2A2A30))
+        b.line(62, 49, 65, 53, c(0xFF1E2027)); b.line(65, 53, 69, 57, c(0xFF1E2027))
+        b.line(62, 48, 68, 51, c(0xFF1A1D24)); b.line(68, 51, 86, 51, c(0xFF1A1D24))
+        // 27" widescreen external monitor (mesh operations display) on VESA stand
+        b.blendRect(monX + 2, monY + 2, monW, monH, BLACK, 0.28f) // wall drop shadow
+        b.rect(82, 55, 12, 2, c(0xFF232730))                      // stand base plate
+        b.hline(83, 92, 55, c(0xFF3B414E))
+        b.blendRect(82, 57, 12, 1, BLACK, 0.35f)
+        b.rect(86, 48, 4, 7, c(0xFF2E333E))                       // stand neck
+        b.vline(87, 48, 54, c(0xFF454C5A))
+        b.rect(monX, monY, monW, monH, c(0xFF222732))             // outer bezel
+        b.hline(monX, monX + monW - 1, monY, c(0xFF4A5160))       // top metallic chamfer
+        b.hline(monX, monX + monW - 1, monY + monH - 2, c(0xFF2E3442)) // chin bar
+        b.hline(monX, monX + monW - 1, monY + monH - 1, c(0xFF171B22))
+        b.hline(87, 88, monY + monH - 2, c(0xFF64748B))           // subtle logo mark
+        b.rect(monScrX, monScrY, monScrW, monScrH, c(0xFF080D17)) // OLED panel
+        // bar lamp rising beside the monitor and overhanging it cleanly
+        b.rect(100, 57, 6, 1, c(0xFF1C1F26)); b.rect(101, 56, 4, 1, c(0xFF2A2E36))
+        b.vline(103, 25, 55, c(0xFF2C313B)); b.vline(104, 25, 55, c(0xFF4A505C))
+        b.set(103, 24, c(0xFF2C313B)); b.set(102, 23, c(0xFF2C313B))
+        b.rect(77, 22, 26, 2, c(0xFF1C2028))
+        b.hline(77, 102, 22, c(0xFF343A46))
+        // closed Legion on right end of desk
+        b.rect(106, 56, 12, 2, c(0xFF1F222A))
+        b.hline(106, 117, 56, c(0xFF3A3F4A))
+        b.set(111, 56, c(0xFF6C7380))
     }
 
     private fun drawChair(b: PixelBuffer) {
@@ -438,22 +686,43 @@ class Room(val w: Int, val h: Int) {
         return i
     }
 
-    private fun applyLamp(b: PixelBuffer) {
-        val warm = c(0xFFFFD39A)
-        for (y in 0 until h) for (x in 0 until w) {
-            val q = quantize(lampIntensity(x, y), x, y, 14f)
-            if (q > 0f) b.data[y * w + x] = addColor(b.data[y * w + x], warm, q)
-        }
-    }
-
-    private fun applyNight(b: PixelBuffer) {
-        val moon = c(0xFF6A88D8)
+    private fun applyEnvironmentLighting(
+        b: PixelBuffer,
+        lit: Boolean,
+        lt: TimeLighting,
+        minuteOfDay: Int,
+        sunriseMin: Int,
+        sunsetMin: Int,
+    ) {
+        val warmLamp = c(0xFFFFD39A)
         val mx = (gapX0 + gapX1) / 2f
+        val ambScale = if (lit) lt.ambientLit else lt.ambientUnlit
+        val isMorningSun = dayPeriodFor(minuteOfDay, sunriseMin, sunsetMin) == DayPeriod.MORNING
+
         for (y in 0 until h) for (x in 0 until w) {
-            var col = scaleColor(b.data[y * w + x], 0.62f)
-            val d = sqrt((x - mx) * (x - mx) + (y - 45f) * (y - 45f))
-            val q = quantize(0.14f * max(0f, 1f - d / 85f), x, y, 10f)
-            if (q > 0f) col = addColor(col, moon, q)
+            // Leave outside balcony sky pixels crisp and unscaled
+            val isOutsideSky = x in gapX0..gapX1 && y in 10 until seamY
+            var col = if (isOutsideSky) b.data[y * w + x] else scaleColor(b.data[y * w + x], ambScale)
+
+            // Smooth balcony light cast (no Bayer dot-grid quantize across broad walls)
+            if (!isOutsideSky && lt.balconyStrength > 0.005f) {
+                val beamCenterX = if (isMorningSun) mx - (y - 35f).coerceAtLeast(0f) * 0.65f else mx - 6f
+                val dxB = (x - beamCenterX)
+                val dyB = (y - 48f)
+                val distB = sqrt(dxB * dxB * 0.65f + dyB * dyB)
+                var balI = lt.balconyStrength * max(0f, 1f - distB / 88f).pow(1.45f)
+                if (isMorningSun && y >= 42 && abs(x - (mx - (y - 26f) * 0.72f)) < 14f) {
+                    balI += lt.balconyStrength * 0.35f * (1f - abs(x - (mx - (y - 26f) * 0.72f)) / 14f)
+                }
+                if (balI > 0.005f) col = addColor(col, lt.balconyCol, balI)
+            }
+
+            // Smooth warm desk bar lamp cone (primary light source at night & post-23:00!)
+            if (lit && !isOutsideSky) {
+                val lampI = lampIntensity(x, y) * lt.lampWeight
+                if (lampI > 0.005f) col = addColor(col, warmLamp, lampI)
+            }
+
             b.data[y * w + x] = col
         }
     }
@@ -461,15 +730,28 @@ class Room(val w: Int, val h: Int) {
     // =========================================================
     // DYNAMIC (per frame)
     // =========================================================
-    fun drawDynamic(f: PixelBuffer, t: Float, env: RoomEnv, theme: String) {
-        drawSky(f, t, env, theme)
+    fun drawDynamic(
+        f: PixelBuffer,
+        t: Float,
+        env: RoomEnv,
+        theme: String,
+        minuteOfDay: Int = currentMinuteOfDay(),
+        sunriseMin: Int? = null,
+        sunsetMin: Int? = null,
+    ) {
+        drawSky(f, t, env, theme, minuteOfDay, sunriseMin ?: 390, sunsetMin ?: 1095)
         drawClockHands(f)
         drawACLife(f, t, env)
+        drawLedBoard(f, t, env)
+        drawGuitarStringsLife(f, t, env)
         drawScreen(f, t, env)
+        drawNodeMonitor(f, t, env)
         drawPhone(f, t, env)
+        drawDeskToy(f, t, env)
         if (env.mugOnDesk) drawMug(f)
         drawTelemetryEffects(f, t, env)
         drawBackgroundActivity(f, t, env)
+        drawPropFeedback(f, t, env)
     }
 
     // ----- Background-activity showcase (idle + user away) -----
@@ -508,7 +790,7 @@ class Room(val w: Int, val h: Int) {
             }
             "cpu", "updating" -> {
                 // Fan spinning on the closed Legion; faster with load
-                val fx = 111; val fy = 53
+                val fx = 112; val fy = 53
                 val frame = ((t * (4f + inten * 14f)).toInt()) % 2
                 val fan = c(0xFF94A3B8)
                 f.set(fx, fy, c(0xFF475569))
@@ -528,8 +810,8 @@ class Room(val w: Int, val h: Int) {
             }
             "charging" -> {
                 val rise = (t * 4f) % 10f
-                f.glyph(71, 50 - rise.toInt(), BOLT_GLYPH, c(0xFFFACC15), 1f - rise / 10f)
-                f.set(73, 57, if ((t % 1.2f) < 0.8f) c(0xFF4ADE80) else c(0xFF166534))
+                f.glyph(70, 50 - rise.toInt(), BOLT_GLYPH, c(0xFFFACC15), 1f - rise / 10f)
+                f.set(72, 57, if ((t % 1.2f) < 0.8f) c(0xFF4ADE80) else c(0xFF166534))
             }
         }
     }
@@ -537,7 +819,65 @@ class Room(val w: Int, val h: Int) {
     /** Props held by The Thing; drawn after the character so they sit on top. */
     fun drawCarry(f: PixelBuffer, rig: CharacterRig, env: RoomEnv) {
         if (!env.carrying || env.bgKind == null) return
-        drawBox(f, (rig.x - 3f).roundToInt(), (rig.y - 22f).roundToInt())
+        drawBox(f, (rig.x - 3f).roundToInt(), (rig.y - 26f).roundToInt())
+    }
+
+    private fun drawDeskToy(f: PixelBuffer, t: Float, env: RoomEnv) {
+        val bounce = if (env.toyBounceTimer > 0f) {
+            (abs(sin(t * 16f)) * 2.2f * (env.toyBounceTimer / 1.6f).coerceIn(0f, 1f)).roundToInt()
+        } else 0
+        val tx = 32
+        val ty = 55 - bounce
+        // Cute mini cream cat/duck desk buddy
+        f.rect(tx, ty + 1, 3, 2, c(0xFFF2EEE6))
+        f.set(tx, ty, c(0xFFF2EEE6)); f.set(tx + 2, ty, c(0xFFF2EEE6)) // tiny ears
+        f.set(tx + 1, ty, c(0xFFFFFBF2))
+        f.set(tx, ty + 1, c(0xFF1E293B)); f.set(tx + 2, ty + 1, c(0xFF1E293B)) // dot eyes
+        f.set(tx + 1, ty + 2, c(0xFFE7A0A8)) // pink nose/blush
+        if (env.toyBounceTimer > 0f) {
+            val spY = ty - 2 - ((1.6f - env.toyBounceTimer) * 3f).toInt()
+            f.blend(tx + 1, spY, c(0xFFF472B6), (env.toyBounceTimer / 1.6f).coerceIn(0f, 1f))
+        }
+    }
+
+    private fun drawGuitarStringsLife(f: PixelBuffer, t: Float, env: RoomEnv) {
+        if (env.guitarStrumTimer <= 0f) return
+        val vib = if ((t * 20f).toInt() % 2 == 0) 0 else 1
+        f.vline(32 + vib, 12, 38, c(0xFFFDE047))
+        val ny = 24 - ((t * 5f) % 8f).toInt()
+        f.blend(39, ny, c(0xFFFACC15), 0.75f)
+        f.blend(40, ny - 1, c(0xFFFACC15), 0.65f)
+    }
+
+    private fun drawPropFeedback(f: PixelBuffer, t: Float, env: RoomEnv) {
+        val prop = env.activePropFlash ?: return
+        if (env.propFlashTimer <= 0f) return
+        val alpha = (env.propFlashTimer / 0.55f).coerceIn(0f, 1f)
+        val col = lerpColor(env.accent, WHITE, 0.35f)
+        val (x0, y0, x1, y1) = when (prop) {
+            RoomProp.MESH_MONITOR -> intArrayOf(monX - 1, monY - 1, monX + monW, monY + monH)
+            RoomProp.LAPTOP -> intArrayOf(38, 32, 62, 57)
+            RoomProp.PHONE_STAND -> intArrayOf(23, 47, 30, 58)
+            RoomProp.WATER_BOTTLE -> intArrayOf(18, 43, 23, 58)
+            RoomProp.CHAI_MUG -> intArrayOf(mugX - 1, mugY - 1, mugX + 4, mugY + 4)
+            RoomProp.GUITAR -> intArrayOf(26, 4, 39, 42)
+            RoomProp.DESK_LAMP -> intArrayOf(76, 21, 105, 26)
+            RoomProp.DESK_TOY -> intArrayOf(31, 53, 35, 58)
+            RoomProp.LED_BOARD -> intArrayOf(ledX - 1, ledY - 1, ledX + ledW, ledY + ledH)
+        }
+        // Crisp pixel corner brackets pulsing around the tapped object
+        for (dx in 0..2) {
+            f.blend(x0 + dx, y0, col, alpha); f.blend(x1 - dx, y0, col, alpha)
+            f.blend(x0 + dx, y1, col, alpha); f.blend(x1 - dx, y1, col, alpha)
+        }
+        for (dy in 1..2) {
+            f.blend(x0, y0 + dy, col, alpha); f.blend(x1, y0 + dy, col, alpha)
+            f.blend(x0, y1 - dy, col, alpha); f.blend(x1, y1 - dy, col, alpha)
+        }
+        val (cx, cy) = propCenter(prop)
+        if ((t * 18f).toInt() % 2 == 0) {
+            f.blend(cx.roundToInt(), (cy - 3f).roundToInt(), WHITE, alpha * 0.8f)
+        }
     }
 
     private fun drawTelemetryEffects(f: PixelBuffer, t: Float, env: RoomEnv) {
@@ -551,10 +891,10 @@ class Room(val w: Int, val h: Int) {
 
         // Desk paper clutter when RAM pressure or git dirty
         if (env.deskClutter >= 1) {
-            f.rect(74, 57, 5, 1, c(0xFFE2E8F0))
+            f.rect(65, 57, 5, 1, c(0xFFE2E8F0))
             if (env.deskClutter >= 2) {
-                f.rect(76, 56, 4, 1, c(0xFFCBD5E1))
-                f.rect(81, 57, 3, 1, c(0xFFFDE68A))
+                f.rect(67, 56, 4, 1, c(0xFFCBD5E1))
+                f.rect(74, 57, 4, 1, c(0xFFFDE68A))
             }
         }
 
@@ -567,23 +907,84 @@ class Room(val w: Int, val h: Int) {
             }
         }
 
-        // Confetti burst on build/test pass or agent completion
+        // Sparkling cyan highlight on the steel water bottle during water reminders
+        if (env.screen == ScreenMode.WATER) {
+            val pulse = 0.5f + 0.5f * sin(t * 7f)
+            f.blend(20, 44, c(0xFF38BDF8), pulse)
+            f.blend(21, 44, c(0xFF7DD3FC), pulse)
+            val bubbleY = 42 - ((t * 5f) % 5f).toInt()
+            f.blend(20 + ((t * 3f).toInt() % 2), bubbleY, c(0xFF38BDF8), 0.8f)
+        }
+
+        // Pompous festival confetti burst on build/test pass or agent completion!
         if (env.confetti) {
-            val cols = intArrayOf(c(0xFF4ADE80), c(0xFF38BDF8), c(0xFFFACC15), c(0xFFF472B6))
-            for (i in 0..11) {
-                val cx = 24 + ((i * 15 + (sin(t * 2.5f + i) * 4f).toInt() + 100) % 140)
-                val cy = 14 + ((i * 9 + (t * 24f).toInt()) % 56)
-                f.set(cx, cy, cols[i % cols.size])
+            drawPompousConfetti(f, t)
+        }
+    }
+
+    private fun drawPompousConfetti(f: PixelBuffer, t: Float) {
+        // 1. Tumbling multi-pixel ribbons & streamers drifting across the room
+        for (i in 0 until 36) {
+            val h1 = hash(i * 17 + 5)
+            val h2 = hash(i * 31 + 11)
+            val speed = 16f + (h1 % 15)
+            val flutter = sin(t * (3.2f + (i % 5) * 0.55f) + i * 1.1f) * (3.5f + (i % 3) * 1.4f)
+            val cx = 10 + ((h1 % 192) + flutter.roundToInt() + 192) % 192
+            val cy = 4 + (((h2 % 76) + (t * speed).toInt()) % 78)
+            val col = CONFETTI_COLS[i % CONFETTI_COLS.size]
+            val spin = ((t * 8.5f + i * 0.7f).toInt()) and 3
+            when (spin) {
+                0 -> { f.set(cx, cy, col); f.set(cx + 1, cy, col) }           // horizontal 2px ribbon
+                1 -> { f.set(cx, cy, col); f.set(cx + 1, cy + 1, col) }       // diagonal streamer
+                2 -> { f.set(cx, cy, col); f.set(cx, cy + 1, col) }           // vertical 2px ribbon
+                else -> { f.set(cx, cy, col); f.blend(cx - 1, cy + 1, col, 0.75f) }
+            }
+        }
+        // 2. Dual side party-cannon arcs launching gold/magenta/cyan sparks over the desk!
+        for (i in 0 until 14) {
+            val leftSide = i % 2 == 0
+            val p = ((t * 1.45f + i * 0.13f) % 1f)
+            val startX = if (leftSide) 18f else 156f
+            val dir = if (leftSide) 1f else -1f
+            val vx = 24f + (hash(i * 19) % 34)
+            val peak = 26f + (hash(i * 23) % 18)
+            val px = (startX + dir * vx * p).roundToInt()
+            val py = (58f - sin(p * PI).toFloat() * peak + p * 8f).roundToInt()
+            val col = CONFETTI_COLS[(i + 2) % CONFETTI_COLS.size]
+            val fade = (1f - p * 0.45f).coerceIn(0.3f, 1f)
+            f.blend(px, py, col, fade)
+            f.blend(px + dir.toInt(), py, WHITE, fade * 0.45f)
+        }
+        // 3. Twinkling 4-point diamond star glints in the upper air
+        for (s in 0 until 7) {
+            val phase = (t * 3.0f + s * 0.85f) % 1.6f
+            if (phase < 0.75f) {
+                val sx = 24 + (hash(s * 43 + 7) % 154)
+                val sy = 10 + (hash(s * 29 + 3) % 34)
+                val a = sin((phase / 0.75f) * PI).toFloat()
+                val starCol = if (s % 2 == 0) c(0xFFFDE047) else WHITE
+                f.blend(sx, sy, starCol, a)
+                f.blend(sx - 1, sy, starCol, a * 0.6f); f.blend(sx + 1, sy, starCol, a * 0.6f)
+                f.blend(sx, sy - 1, starCol, a * 0.6f); f.blend(sx, sy + 1, starCol, a * 0.6f)
             }
         }
     }
 
-    private fun drawSky(f: PixelBuffer, t: Float, env: RoomEnv, theme: String) {
+    private fun drawSky(
+        f: PixelBuffer,
+        t: Float,
+        env: RoomEnv,
+        theme: String,
+        minuteOfDay: Int,
+        sunriseMin: Int,
+        sunsetMin: Int,
+    ) {
         val wx = env.weather
-        if (theme != "day" && wx == "clear") {
+        val lt = computeLighting(theme, minuteOfDay, wx, sunriseMin, sunsetMin)
+        if (lt.starAlpha > 0.05f && wx == "clear") {
             stars.forEachIndexed { i, (sx, sy) ->
-                val tw = 0.5f + 0.5f * sin(t * 1.7f + i * 2.3f)
-                if (tw > 0.25f) f.blend(gapX0 + sx, sy, WHITE, tw * 0.9f)
+                val tw = (0.5f + 0.5f * sin(t * 1.7f + i * 2.3f)) * lt.starAlpha
+                if (tw > 0.18f) f.blend(gapX0 + sx, sy, WHITE, tw * 0.92f)
             }
         }
         // Dynamic weather outside balcony!
@@ -622,8 +1023,9 @@ class Room(val w: Int, val h: Int) {
                 }
             }
         }
-        // fairy light strings (catenary)
+        // fairy light strings (catenary) - shine brightly after sunset & post-23:00!
         val bulbCols = intArrayOf(c(0xFFFFD166), c(0xFFFFA94D), c(0xFFFF8FA3), c(0xFFFFE8A3))
+        val fairyGain = lt.fairyGlow
         for ((sIdx, baseY) in intArrayOf(18, 33).withIndex()) {
             val mid = (gapX0 + gapX1) / 2f
             val half = (gapX1 - gapX0) / 2f
@@ -635,11 +1037,12 @@ class Room(val w: Int, val h: Int) {
                     val idx = x + sIdx * 5
                     val on = sin(t * 2.1f + idx * 1.37f) > -0.35f
                     val col = bulbCols[idx % bulbCols.size]
-                    if (on) {
-                        f.set(x, y + 1, col)
-                        f.blend(x - 1, y + 1, col, 0.25f); f.blend(x + 1, y + 1, col, 0.25f)
-                        f.blend(x, y + 2, col, 0.3f)
-                    } else f.set(x, y + 1, lerpColor(col, BLACK, 0.6f))
+                    if (on && fairyGain > 0.2f) {
+                        f.set(x, y + 1, lerpColor(c(0xFF5A4A38), col, fairyGain))
+                        val halo = 0.28f * fairyGain
+                        f.blend(x - 1, y + 1, col, halo); f.blend(x + 1, y + 1, col, halo)
+                        f.blend(x, y + 2, col, halo * 1.2f)
+                    } else f.set(x, y + 1, lerpColor(col, BLACK, 0.7f))
                 }
             }
         }
@@ -670,6 +1073,120 @@ class Room(val w: Int, val h: Int) {
         val cx = clockX; val cy = clockY
         f.line(cx, cy, (cx + cos(ma) * 3.6).roundToInt(), (cy + sin(ma) * 3.6).roundToInt(), c(0xFF2A2630))
         f.line(cx, cy, (cx + cos(ha) * 2.3).roundToInt(), (cy + sin(ha) * 2.3).roundToInt(), c(0xFFB3202A))
+    }
+
+    private fun ledGlyph(ch: Char): Array<String> = when (ch.uppercaseChar()) {
+        'A' -> arrayOf(".#.", "#.#", "###", "#.#", "#.#")
+        'B' -> arrayOf("##.", "#.#", "##.", "#.#", "##.")
+        'C' -> arrayOf(".##", "#..", "#..", "#..", ".##")
+        'D' -> arrayOf("##.", "#.#", "#.#", "#.#", "##.")
+        'E' -> arrayOf("###", "#..", "##.", "#..", "###")
+        'F' -> arrayOf("###", "#..", "##.", "#..", "#..")
+        'G' -> arrayOf(".##", "#..", "#.#", "#.#", ".##")
+        'H' -> arrayOf("#.#", "#.#", "###", "#.#", "#.#")
+        'I' -> arrayOf("###", ".#.", ".#.", ".#.", "###")
+        'J' -> arrayOf("..#", "..#", "..#", "#.#", ".#.")
+        'K' -> arrayOf("#.#", "#.#", "##.", "#.#", "#.#")
+        'L' -> arrayOf("#..", "#..", "#..", "#..", "###")
+        'M' -> arrayOf("#.#", "###", "###", "#.#", "#.#")
+        'N' -> arrayOf("###", "#.#", "#.#", "#.#", "#.#")
+        'O' -> arrayOf(".#.", "#.#", "#.#", "#.#", ".#.")
+        'P' -> arrayOf("##.", "#.#", "##.", "#..", "#..")
+        'Q' -> arrayOf(".#.", "#.#", "#.#", ".##", "..#")
+        'R' -> arrayOf("##.", "#.#", "##.", "#.#", "#.#")
+        'S' -> arrayOf(".##", "#..", ".#.", "..#", "##.")
+        'T' -> arrayOf("###", ".#.", ".#.", ".#.", ".#.")
+        'U' -> arrayOf("#.#", "#.#", "#.#", "#.#", "###")
+        'V' -> arrayOf("#.#", "#.#", "#.#", ".#.", ".#.")
+        'W' -> arrayOf("#.#", "#.#", "###", "###", "#.#")
+        'X' -> arrayOf("#.#", "#.#", ".#.", "#.#", "#.#")
+        'Y' -> arrayOf("#.#", "#.#", ".#.", ".#.", ".#.")
+        'Z' -> arrayOf("###", "..#", ".#.", "#..", "###")
+        '0' -> arrayOf("###", "#.#", "#.#", "#.#", "###")
+        '1' -> arrayOf(".#.", "##.", ".#.", ".#.", "###")
+        '2' -> arrayOf("##.", "..#", ".#.", "#..", "###")
+        '3' -> arrayOf("##.", "..#", ".#.", "..#", "##.")
+        '4' -> arrayOf("#.#", "#.#", "###", "..#", "..#")
+        '5' -> arrayOf("###", "#..", "##.", "..#", "##.")
+        '6' -> arrayOf(".##", "#..", "###", "#.#", "###")
+        '7' -> arrayOf("###", "..#", ".#.", ".#.", ".#.")
+        '8' -> arrayOf("###", "#.#", "###", "#.#", "###")
+        '9' -> arrayOf("###", "#.#", "###", "..#", "##.")
+        '!' -> arrayOf(".#.", ".#.", ".#.", "...", ".#.")
+        '?' -> arrayOf("##.", "..#", ".#.", "...", ".#.")
+        ':' -> arrayOf("...", ".#.", "...", ".#.", "...")
+        '.' -> arrayOf("...", "...", "...", "...", ".#.")
+        '-' -> arrayOf("...", "...", "###", "...", "...")
+        '%' -> arrayOf("#.#", "..#", ".#.", "#..", "#.#")
+        '/' -> arrayOf("..#", "..#", ".#.", "#..", "#..")
+        else -> arrayOf("...", "...", "...", "...", "...")
+    }
+
+    private fun drawLedBoard(f: PixelBuffer, t: Float, env: RoomEnv) {
+        val isAlert = env.ledMode == "alert"
+        val isOff = env.ledMode == "off" || (env.screen == ScreenMode.OFF && !isAlert)
+
+        if (!isOff) {
+            val pulse = if (isAlert) (0.55f + 0.45f * sin(t * 9f)) else 1f
+            val glowCol = if (isAlert) c(0xFFEF4444) else c(0xFFFF5A1F)
+            val maxA = if (isAlert) 0.30f * pulse else 0.12f
+            for (y in ledY - 3..ledY + ledH + 2) for (x in ledX - 4..ledX + ledW + 3) {
+                if (x in ledX until ledX + ledW && y in ledY until ledY + ledH) continue
+                val dx = max(0, max(ledX - x, x - (ledX + ledW - 1)))
+                val dy = max(0, max(ledY - y, y - (ledY + ledH - 1)))
+                val d = sqrt((dx * dx + dy * dy).toFloat())
+                val a = maxA * max(0f, 1f - d / 4.5f)
+                if (a > 0.005f) f.add(x, y, glowCol, a)
+            }
+        }
+
+        // Clean frameless/bezel LED screen (no top metal hanging parts)
+        f.rect(ledX, ledY, ledW, ledH, c(0xFF181A22))
+        f.hline(ledX, ledX + ledW - 1, ledY, c(0xFF3E4556))
+        f.hline(ledX, ledX + ledW - 1, ledY + ledH - 1, c(0xFF0E0F14))
+        val innerX = ledX + 1; val innerY = ledY + 1
+        val innerW = ledW - 2; val innerH = ledH - 2
+        f.rect(innerX, innerY, innerW, innerH, c(0xFF0A0608))
+
+        if (isOff) return
+
+        val dimDot = if (isAlert) c(0xFF2E1012) else c(0xFF24110E)
+        for (ry in innerY until innerY + innerH) {
+            for (rx in innerX until innerX + innerW) {
+                f.set(rx, ry, dimDot)
+            }
+        }
+
+        val text = env.ledText.ifBlank { if (isAlert) "ALERT!" else "CHILL" }.uppercase()
+        val blinkOff = isAlert && (t % 0.7f) > 0.52f
+        if (blinkOff) return
+
+        val ledCol = if (isAlert) c(0xFFFF4438) else c(0xFFFF732D)
+        val totalW = text.length * 4 - 1
+        val startX = if (totalW <= innerW) {
+            innerX + (innerW - totalW) / 2
+        } else {
+            val span = totalW + innerW + 4
+            innerX + innerW - ((t * 11f).toInt() % span)
+        }
+        val textY = innerY + 1
+
+        for (i in text.indices) {
+            val gx = startX + i * 4
+            if (gx + 3 <= innerX || gx >= innerX + innerW) continue
+            val glyph = ledGlyph(text[i])
+            for (r in glyph.indices) {
+                val row = glyph[r]
+                for (colIdx in row.indices) {
+                    if (row[colIdx] != '#') continue
+                    val px = gx + colIdx
+                    val py = textY + r
+                    if (px in innerX until innerX + innerW && py in innerY until innerY + innerH) {
+                        f.set(px, py, ledCol)
+                    }
+                }
+            }
+        }
     }
 
     private fun drawACLife(f: PixelBuffer, t: Float, env: RoomEnv) {
@@ -774,6 +1291,19 @@ class Room(val w: Int, val h: Int) {
                 f.vline(x0 + 9, y0 + 6, y0 + 8, c(0xFFFBBF24)); f.set(x0 + 9, y0 + 9, c(0xFFFBBF24))
                 glow = c(0xFFEF4444); glowA = 0.2f
             }
+            ScreenMode.WATER -> {
+                f.rect(x0, y0, sw, sh, c(0xFF071526))
+                // Pixel water tumbler in center of laptop screen filling with animated wave
+                val gx = x0 + 6; val gy = y0 + 2; val gw = 7; val gh = 7
+                f.rect(gx, gy, gw, gh, c(0xFFBAE6FD))
+                f.rect(gx + 1, gy, gw - 2, gh - 1, c(0xFF0C223B))
+                val fillH = 3 + ((sin(t * 2.4f) * 0.5f + 0.5f) * 2.5f).roundToInt()
+                f.rect(gx + 1, gy + gh - 1 - fillH, gw - 2, fillH, c(0xFF0284C7))
+                val waveX = gx + 1 + ((t * 6f).toInt() % (gw - 2))
+                f.hline(gx + 1, gx + gw - 2, gy + gh - 1 - fillH, c(0xFF38BDF8))
+                f.set(waveX, gy + gh - 1 - fillH, c(0xFFE0F2FE))
+                glow = c(0xFF38BDF8); glowA = 0.24f
+            }
             ScreenMode.BG_CPU -> {
                 // Live-ish per-core load bars
                 f.rect(x0, y0, sw, sh, c(0xFF0B111C))
@@ -839,9 +1369,165 @@ class Room(val w: Int, val h: Int) {
                 val dx = max(0, max(x0 - x, x - (x0 + sw - 1)))
                 val dy = max(0, max(y0 - y, y - (y0 + sh - 1)))
                 val d = sqrt((dx * dx + dy * dy).toFloat())
-                val q = quantize(glowA * max(0f, 1f - d / 11f), x, y, 10f)
-                if (q > 0f) f.add(x, y, glow, q)
+                val g = glowA * max(0f, 1f - d / 11f)
+                if (g > 0.005f) f.add(x, y, glow, g)
             }
+        }
+    }
+
+    private fun drawNodeCard(
+        f: PixelBuffer,
+        cx0: Int,
+        cy0: Int,
+        node: ConnectorNode,
+        pulse: Float,
+        t: Float,
+    ) {
+        // 10x9 node card
+        val cw = 10; val ch = 9
+        val borderCol = if (node.online) {
+            lerpColor(c(0xFF15803D), c(0xFF4ADE80), pulse)
+        } else {
+            if ((t % 1.0f) < 0.55f) c(0xFFEF4444) else c(0xFF7F1D1D)
+        }
+        f.rect(cx0, cy0, cw, ch, c(0xFF0E1626))
+        f.hline(cx0, cx0 + cw - 1, cy0, borderCol) // crisp colored status header strip
+
+        // 2x2 glowing active LED dot
+        val ledCol = if (node.online) lerpColor(c(0xFF22C55E), c(0xFF86EFAC), pulse) else borderCol
+        f.rect(cx0 + 1, cy0 + 2, 2, 2, ledCol)
+        if (node.online) {
+            f.blend(cx0 + 3, cy0 + 2, c(0xFF4ADE80), 0.35f)
+            f.blend(cx0 + 1, cy0 + 4, c(0xFF4ADE80), 0.35f)
+        }
+
+        // OS micro-glyph: Windows 2x2 pane grid vs Linux terminal prompt `>_`
+        val isWin = node.os.contains("win") || node.name.contains("win")
+        val osCol = if (node.online) (if (isWin) c(0xFF38BDF8) else c(0xFFE2E8F0)) else c(0xFF475569)
+        if (isWin) {
+            f.set(cx0 + 5, cy0 + 2, osCol); f.set(cx0 + 6, cy0 + 2, osCol)
+            f.set(cx0 + 5, cy0 + 3, osCol); f.set(cx0 + 6, cy0 + 3, osCol)
+        } else {
+            f.set(cx0 + 4, cy0 + 2, osCol); f.set(cx0 + 5, cy0 + 3, osCol); f.set(cx0 + 6, cy0 + 3, c(0xFF4ADE80))
+        }
+
+        // Gold crown pixel on Telegram Main active node
+        if (node.isMain && node.online) {
+            f.set(cx0 + 8, cy0 + 2, c(0xFFFACC15))
+            f.set(cx0 + 8, cy0 + 3, c(0xFFF59E0B))
+        }
+
+        // CPU load bar (width 8px across card)
+        f.hline(cx0 + 1, cx0 + 8, cy0 + 5, c(0xFF1E293B))
+        if (node.online) {
+            val cpu = ((node.cpuPercent ?: 0f) / 100f).coerceIn(0f, 1f)
+            val bw = (cpu * 8f).roundToInt().coerceAtLeast(1)
+            val cpuCol = if (cpu > 0.75f) c(0xFFFB923C) else c(0xFF38BDF8)
+            f.hline(cx0 + 1, cx0 + bw, cy0 + 5, cpuCol)
+        }
+
+        // Battery / health bar + sync indicator pixel at bottom-right
+        f.hline(cx0 + 1, cx0 + 6, cy0 + 7, c(0xFF1E293B))
+        if (node.online) {
+            val batt = ((node.battery ?: 100) / 100f).coerceIn(0.15f, 1f)
+            val bbw = (batt * 6f).roundToInt().coerceAtLeast(1)
+            f.hline(cx0 + 1, cx0 + bbw, cy0 + 7, c(0xFF22C55E))
+            f.set(cx0 + 8, cy0 + 7, if (node.inSync) c(0xFF4ADE80) else c(0xFFF59E0B))
+        }
+    }
+
+    private fun drawNodeMonitor(f: PixelBuffer, t: Float, env: RoomEnv) {
+        val x0 = monScrX; val y0 = monScrY; val mw = monScrW; val mh = monScrH
+        // Monitor sleeps when laptop/room sleeps
+        if (env.screen == ScreenMode.OFF) {
+            f.rect(x0, y0, mw, mh, c(0xFF06080D))
+            f.line(x0 + 17, y0 + 2, x0 + 23, y0 + 8, c(0xFF111620))
+            f.set(monX + monW - 3, monY + monH - 2, c(0xFF334155)) // standby power LED
+            return
+        }
+
+        f.rect(x0, y0, mw, mh, c(0xFF080D17))
+        // Power LED on monitor chin
+        f.set(monX + monW - 3, monY + monH - 2, c(0xFF4ADE80))
+
+        // Top dashboard title bar (2px)
+        f.rect(x0, y0, mw, 2, c(0xFF111B2E))
+        f.set(x0 + 1, y0, c(0xFF38BDF8)); f.set(x0 + 3, y0, c(0xFF4ADE80)); f.set(x0 + 5, y0, c(0xFF38BDF8))
+
+        if (!env.connectorAvailable || env.connectorNodes.isEmpty()) {
+            val on = (t % 1.6f) < 0.8f
+            f.hline(x0 + 8, x0 + 17, y0 + 7, c(0xFF1E293B))
+            f.rect(x0 + 12, y0 + 6, 2, 2, if (on) c(0xFF64748B) else c(0xFF334155))
+            return
+        }
+
+        val nodes = env.connectorNodes
+        val anyOffline = nodes.any { !it.online }
+        val allSynced = nodes.all { !it.online || it.inSync }
+        val pulse = 0.55f + 0.45f * sin(t * 3.4f)
+
+        // Header overall mesh status LED (top-right)
+        val hdrLed = when {
+            anyOffline -> if ((t % 0.9f) < 0.5f) c(0xFFEF4444) else c(0xFF7F1D1D)
+            !allSynced -> c(0xFFF59E0B)
+            else -> c(0xFF22C55E)
+        }
+        f.set(x0 + mw - 2, y0, hdrLed)
+
+        // Side-by-side node topology cards + live mesh link bridge in between
+        if (nodes.size >= 2) {
+            drawNodeCard(f, x0 + 1, y0 + 3, nodes[0], pulse, t)
+            drawNodeCard(f, x0 + 15, y0 + 3, nodes[1], pulse, t)
+
+            // Center 4px mesh bridge (x0+11 .. x0+14) at y0+6..y0+8
+            val bothUp = nodes[0].online && nodes[1].online
+            if (bothUp) {
+                f.hline(x0 + 11, x0 + 14, y0 + 7, c(0xFF164E63))
+                // Traveling packet bouncing across the Tailscale mesh link
+                val cyc = (t * 4.5f) % 6f
+                val px = if (cyc < 3f) cyc.toInt() else (5 - cyc.toInt()).coerceIn(0, 3)
+                f.set(x0 + 11 + px, y0 + 7, c(0xFF4ADE80))
+            } else {
+                // Broken link indicator
+                f.set(x0 + 12, y0 + 6, c(0xFFEF4444)); f.set(x0 + 13, y0 + 8, c(0xFFEF4444))
+                f.set(x0 + 13, y0 + 6, c(0xFFEF4444)); f.set(x0 + 12, y0 + 8, c(0xFFEF4444))
+            }
+        } else {
+            drawNodeCard(f, x0 + 8, y0 + 3, nodes[0], pulse, t)
+        }
+
+        // Bottom live ECG / mesh heartbeat waveform strip (y0 + 13..14)
+        val waveY = y0 + 14
+        val sweep = ((t * 14f).toInt()) % (mw - 2)
+        for (ix in 0 until mw - 2) {
+            val dist = (sweep - ix + (mw - 2)) % (mw - 2)
+            val wy = when {
+                !anyOffline && dist == 0 -> waveY - 1
+                !anyOffline && dist == 1 -> waveY - 2
+                !anyOffline && dist == 2 -> waveY
+                else -> waveY
+            }
+            val wc = when {
+                anyOffline -> if ((ix + (t * 4f).toInt()) % 3 == 0) c(0xFFEF4444) else c(0xFF450A0A)
+                dist in 0..3 -> lerpColor(c(0xFF4ADE80), c(0xFF166534), dist / 4f)
+                else -> c(0xFF143326)
+            }
+            f.set(x0 + 1 + ix, wy, wc)
+        }
+
+        // Smooth ambient monitor glow onto surrounding wall & desk
+        val glowCol = if (anyOffline) c(0xFFEF4444) else c(0xFF22C55E)
+        val glowA = if (anyOffline) 0.16f else 0.10f
+        for (y in y0 - 8 until y0 + mh + 10) for (x in x0 - 9 until x0 + mw + 9) {
+            if (x in monX until monX + monW && y in monY until monY + monH) continue
+            if (x in 39..61 && y in 33..49) continue
+            if (x in 77..104 && y in 22..24) continue
+            if (x in 103..104 && y in 25..55) continue
+            val dx = max(0, max(x0 - x, x - (x0 + mw - 1)))
+            val dy = max(0, max(y0 - y, y - (y0 + mh - 1)))
+            val d = sqrt((dx * dx + dy * dy).toFloat())
+            val g = glowA * max(0f, 1f - d / 9f)
+            if (g > 0.005f) f.add(x, y, glowCol, g)
         }
     }
 
@@ -856,8 +1542,8 @@ class Room(val w: Int, val h: Int) {
                 f.set(x0 + 5, y0 + 1, c(0xFFB9BCF8)); f.set(x0 + 5, y0 + 3, c(0xFFB9BCF8))
             }
             for (y in y0 - 3..y0 + phScrH + 2) for (x in x0 - 4..x0 + phScrW + 3) {
-                val q = quantize(0.18f * pulse * max(0f, 1f - (abs(x - x0 - 1.5f) + abs(y - y0 - 3f)) / 8f), x, y, 8f)
-                if (q > 0f && !(x in 24..29 && y in 48..56)) f.add(x, y, c(0xFF7C83F2), q)
+                val g = 0.18f * pulse * max(0f, 1f - (abs(x - x0 - 1.5f) + abs(y - y0 - 3f)) / 8f)
+                if (g > 0.005f && !(x in 24..29 && y in 48..56)) f.add(x, y, c(0xFF7C83F2), g)
             }
         } else {
             f.rect(x0, y0, phScrW, phScrH, if (env.lampOn) c(0xFF162038) else c(0xFF080B12))

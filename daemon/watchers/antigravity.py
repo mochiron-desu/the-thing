@@ -84,6 +84,7 @@ def inspect_antigravity(
         return res
 
     active_conv_ids.sort(key=lambda item: item[0], reverse=True)
+    live_session_cnt = sum(1 for mtime, _, _, _ in active_conv_ids if (now - mtime) <= max(active_window_sec * 4.0, 120.0))
     most_recent_mtime, size, transcript_path, conv_id = active_conv_ids[0]
     age = now - most_recent_mtime
     cache_key = str(transcript_path)
@@ -95,7 +96,7 @@ def inspect_antigravity(
         if prev_status.state == "idle" or (prev_status.state == "approval_needed" and age <= 300.0):
             res = AntigravityStatus(
                 state=prev_status.state,
-                active_sessions=len(active_conv_ids),
+                active_sessions=live_session_cnt,
                 current_tool=prev_status.current_tool,
                 detail=prev_status.detail,
                 phase=prev_status.phase,
@@ -118,7 +119,7 @@ def inspect_antigravity(
 
     if not last_entry:
         state = "working" if age <= active_window_sec else "idle"
-        res = AntigravityStatus(state=state, active_sessions=len(active_conv_ids), phase="coding" if state == "working" else "idle")
+        res = AntigravityStatus(state=state, active_sessions=live_session_cnt, phase="coding" if state == "working" else "idle")
         _CACHE[cache_key] = (most_recent_mtime, size, res)
         return res
 
@@ -130,7 +131,7 @@ def inspect_antigravity(
     if "ask_question" in tool_names and age >= 1.5:
         res = AntigravityStatus(
             state="approval_needed",
-            active_sessions=len(active_conv_ids),
+            active_sessions=max(1, live_session_cnt),
             current_tool="ask_question",
             detail="Waiting for your answer",
             phase="approval",
@@ -139,7 +140,7 @@ def inspect_antigravity(
         if age >= approval_stall_sec and age <= 300.0:
             res = AntigravityStatus(
                 state="approval_needed",
-                active_sessions=len(active_conv_ids),
+                active_sessions=max(1, live_session_cnt),
                 current_tool=last_tool,
                 detail=f"Pending: {last_tool}",
                 phase="approval",
@@ -147,28 +148,28 @@ def inspect_antigravity(
         elif age <= active_window_sec:
             res = AntigravityStatus(
                 state="working",
-                active_sessions=len(active_conv_ids),
+                active_sessions=max(1, live_session_cnt),
                 current_tool=last_tool,
                 detail=f"Running {last_tool}",
                 phase=_classify_tool_phase(last_tool),
             )
         else:
-            res = AntigravityStatus(state="idle", active_sessions=len(active_conv_ids), phase="idle")
+            res = AntigravityStatus(state="idle", active_sessions=live_session_cnt, phase="idle")
     elif age <= active_window_sec:
         if entry_type == "PLANNER_RESPONSE" and not tool_names:
-            res = AntigravityStatus(state="idle", active_sessions=len(active_conv_ids), phase="idle")
+            res = AntigravityStatus(state="idle", active_sessions=live_session_cnt, phase="idle")
             if bus and cached and cached[2].state == "working":
                 bus.emit(NormalizedEvent("agent.completed", "antigravity", {"session": conv_id[:8]}, priority=64, ttl_sec=5.0))
         else:
             res = AntigravityStatus(
                 state="working",
-                active_sessions=len(active_conv_ids),
+                active_sessions=max(1, live_session_cnt),
                 current_tool=last_tool,
                 detail="Thinking...",
                 phase=_classify_tool_phase(last_tool),
             )
     else:
-        res = AntigravityStatus(state="idle", active_sessions=len(active_conv_ids), phase="idle")
+        res = AntigravityStatus(state="idle", active_sessions=live_session_cnt, phase="idle")
 
     _CACHE[cache_key] = (most_recent_mtime, size, res)
     if health:

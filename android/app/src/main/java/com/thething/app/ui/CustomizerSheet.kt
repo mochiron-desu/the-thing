@@ -220,6 +220,7 @@ private fun CustomizerContent(
                 "idle" to "Idle",
                 "working" to "Working",
                 "approval_needed" to "Approval!",
+                "water_reminder" to "Water",
                 "media" to "Media",
                 "on_call" to "On Call",
                 "teams_notif" to "Teams",

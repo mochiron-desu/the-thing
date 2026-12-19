@@ -3,8 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 from dbus_next.aio import MessageBus
 from dbus_next.constants import BusType, MessageType
@@ -30,6 +31,7 @@ class NotificationWatcher:
         self.event_bus = bus
         self.health = health
         self.latest: Optional[NotificationEvent] = None
+        self.history: Deque[NotificationEvent] = deque(maxlen=6)
         self._task: Optional[asyncio.Task[None]] = None
         self._dbus: Optional[MessageBus] = None
         self.priority_apps: List[str] = ["teams", "microsoft teams", "slack", "google chrome", "thunderbird"]
@@ -63,6 +65,20 @@ class NotificationWatcher:
 
     def dismiss(self) -> None:
         self.latest = None
+
+    def recent_history(self) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for ev in reversed(self.history):
+            safe_summary = ev.summary[:80] if (self.include_body and ev.summary) else f"{ev.app} alert"
+            out.append(
+                {
+                    "app": ev.app,
+                    "summary": safe_summary,
+                    "is_teams": ev.is_teams,
+                    "ts": round(ev.timestamp, 1),
+                }
+            )
+        return out
 
     async def _listen_loop(self) -> None:
         backoff = 2.0
@@ -119,6 +135,7 @@ class NotificationWatcher:
             timestamp=time.time(),
         )
         self.latest = ev
+        self.history.append(ev)
         if self.health:
             self.health.event_count += 1
             self.health.record_ok(0.1, f"last={ev.app}")

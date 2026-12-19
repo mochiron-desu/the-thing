@@ -14,6 +14,22 @@ class WeatherStatus:
     temp_c: Optional[int] = None
     city: Optional[str] = None
     is_day: bool = False
+    sunrise_min: Optional[int] = None
+    sunset_min: Optional[int] = None
+
+
+def _parse_iso_hhmm_min(raw: object) -> Optional[int]:
+    if not isinstance(raw, str) or "T" not in raw:
+        return None
+    try:
+        hhmm = raw.split("T", 1)[1][:5]
+        h_s, m_s = hhmm.split(":", 1)
+        h, m = int(h_s), int(m_s)
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return h * 60 + m
+    except Exception:
+        return None
+    return None
 
 
 def _map_wmo_code(code: int) -> str:
@@ -49,26 +65,34 @@ def _fetch_sync() -> Optional[WeatherStatus]:
         if lat is None or lon is None:
             return None
 
-        # 2. Current weather from Open-Meteo (no API key)
+        # 2. Current weather + daily sunrise/sunset from Open-Meteo (no API key)
         url = (
             f"https://api.open-meteo.com/v1/forecast"
             f"?latitude={lat}&longitude={lon}"
             f"&current=temperature_2m,weather_code,is_day"
+            f"&daily=sunrise,sunset&timezone=auto&forecast_days=1"
         )
         req_wx = urllib.request.Request(url, headers={"User-Agent": "the-thing/1.0"})
         with urllib.request.urlopen(req_wx, timeout=5.0) as resp:
             wx = json.loads(resp.read().decode("utf-8"))
 
         cur = wx.get("current", {})
+        daily = wx.get("daily", {})
         temp = cur.get("temperature_2m")
         code = int(cur.get("weather_code", 0))
         is_day = bool(cur.get("is_day", 0))
+        sunrises = daily.get("sunrise") or []
+        sunsets = daily.get("sunset") or []
+        sunrise_min = _parse_iso_hhmm_min(sunrises[0]) if sunrises else None
+        sunset_min = _parse_iso_hhmm_min(sunsets[0]) if sunsets else None
 
         return WeatherStatus(
             condition=_map_wmo_code(code),
             temp_c=int(round(float(temp))) if temp is not None else None,
             city=str(city) if city else None,
             is_day=is_day,
+            sunrise_min=sunrise_min,
+            sunset_min=sunset_min,
         )
     except Exception:
         return None

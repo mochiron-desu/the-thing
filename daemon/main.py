@@ -16,20 +16,25 @@ from daemon.adb_bridge import AdbBridge
 from daemon.background import BackgroundActivityTracker
 from daemon.config import ConfigStore
 from daemon.events import CapabilityRegistry, EventBus, NormalizedEvent
+from daemon.recap import AwayRecapTracker
 from daemon.state_engine import LayeredStateResolver
 from daemon.telemetry import TelemetrySnapshot
 from daemon.watchers.antigravity import AntigravityStatus, inspect_antigravity
 from daemon.watchers.audio import AudioWatcher
+from daemon.watchers.connector import ConnectorWatcher
 from daemon.watchers.connectivity import ConnectivityWatcher
 from daemon.watchers.dev_hooks import DevHooksWatcher
 from daemon.watchers.filesystem import FilesystemWatcher
 from daemon.watchers.gnome import GnomeWatcher
 from daemon.watchers.hardware import HardwareWatcher
+from daemon.watchers.hydration import HydrationScheduler
 from daemon.watchers.media import MediaStatus, MediaWatcher
 from daemon.watchers.notifications import NotificationWatcher
 from daemon.watchers.power import PowerAndSessionWatcher
+from daemon.watchers.relay_client import CloudflareRelayClient
 from daemon.watchers.system_telemetry import SystemTelemetryCollector
 from daemon.watchers.weather import WeatherWatcher
+from daemon.watchers.web_trigger import WebTriggerServer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -89,6 +94,46 @@ class TheThingDaemon:
         self.agy_health = self.caps.register_collector("antigravity")
         self.weather = WeatherWatcher()
         self.background = BackgroundActivityTracker()
+        hyd_cfg = self.cfg.data.get("hydration", {})
+        self.hydration = HydrationScheduler(
+            self.bus,
+            schedule=hyd_cfg.get("schedule"),
+            reminder_ttl_sec=float(hyd_cfg.get("reminder_ttl_sec", 90.0)),
+            state_path=Path(str(hyd_cfg.get("state_path", "~/.local/state/the-thing/hydration.json"))),
+        )
+        recap_cfg = self.cfg.data.get("recap", {})
+        self.recap = AwayRecapTracker(
+            self.bus,
+            ttl_sec=float(recap_cfg.get("ttl_sec", 14.0)),
+        )
+        wt_cfg = self.cfg.data.get("web_trigger", {})
+        self.web_trigger = WebTriggerServer(
+            self.bus,
+            self.caps.register_collector("web_trigger"),
+            host=str(wt_cfg.get("host", "127.0.0.1")),
+            port=int(wt_cfg.get("port", 27191)),
+            allowed_origins=[str(o) for o in wt_cfg.get("allowed_origins", [])],
+            default_ttl_sec=float(wt_cfg.get("default_ttl_sec", 14.0)),
+            per_ip_limit=int(wt_cfg.get("per_ip_limit", 2)),
+            per_ip_window_sec=float(wt_cfg.get("per_ip_window_sec", 30.0)),
+            global_cooldown_sec=float(wt_cfg.get("global_cooldown_sec", 6.0)),
+            shared_secret=str(wt_cfg.get("shared_secret", "")) or None,
+        )
+        relay_cfg = self.cfg.data.get("cloudflare_relay", {})
+        self.relay_client = CloudflareRelayClient(
+            self.caps.register_collector("cloudflare_relay"),
+            relay_url=str(relay_cfg.get("url", "")),
+            relay_token=str(relay_cfg.get("token", "")),
+            local_alert_url=f"http://{wt_cfg.get('host', '127.0.0.1')}:{int(wt_cfg.get('port', 27191))}/api/v1/alert",
+        )
+        conn_cfg = self.cfg.data.get("connector", {})
+        self.connector = ConnectorWatcher(
+            self.bus,
+            self.caps.register_collector("telegram_connector"),
+            url=str(conn_cfg.get("url", "http://127.0.0.1:8765/api/peer/nodes")),
+            secret_path=Path(str(conn_cfg.get("secret_path", "/home/surajwork/Coding/misc/telegram-antigravity-connector/.peer_secret"))),
+            poll_sec=float(conn_cfg.get("poll_sec", 10.0)),
+        )
 
         self.clients: Set[ServerConnection] = set()
         self.last_payload_json: str = ""
@@ -111,6 +156,12 @@ class TheThingDaemon:
         self.connectivity.expose_ssid = bool(self.cfg.data.get("connectivity", {}).get("expose_ssid", True))
         self.fs_watcher.watch_dirs = self.cfg.fs_watch_dirs
         self.dev_hooks.watched_repos = self.cfg.watched_repos
+        hyd_cfg = self.cfg.data.get("hydration", {})
+        if hyd_cfg.get("schedule"):
+            self.hydration.schedule = [str(s) for s in hyd_cfg["schedule"]]
+        self.hydration.reminder_ttl_sec = float(hyd_cfg.get("reminder_ttl_sec", 90.0))
+        recap_cfg = self.cfg.data.get("recap", {})
+        self.recap.ttl_sec = float(recap_cfg.get("ttl_sec", 14.0))
 
     async def handle_client(self, ws: ServerConnection) -> None:
         self.clients.add(ws)
@@ -138,6 +189,16 @@ class TheThingDaemon:
             await self.media.control(str(msg.get("action", "")))
         elif cmd == "dismiss_notif":
             self.notifs.dismiss()
+        elif cmd == "dismiss_water":
+            self.hydration.dismiss(drank=True)
+        elif cmd == "log_water":
+            self.hydration.log_sip()
+        elif cmd == "trigger_water":
+            self.hydration.trigger_now()
+        elif cmd == "dismiss_recap":
+            self.recap.dismiss()
+        elif cmd == "dismiss_led_alert":
+            self.web_trigger.dismiss_alert()
         elif cmd == "diagnostics":
             await ws.send(
                 json.dumps(
@@ -171,6 +232,12 @@ class TheThingDaemon:
 
     def _payload_fingerprint(self, p: Dict[str, Any]) -> str:
         # Exclude volatile timestamp & sub-1% float noise to prevent redundant broadcasts
+        conn = dict(p["connector"])
+        conn.pop("checked_ts", None)
+        conn["nodes"] = [
+            {k: v for k, v in n.items() if k != "last_heartbeat_ts"}
+            for n in conn.get("nodes", [])
+        ]
         slim = {
             "primary": p["primary_state"],
             "mood": p["mood_text"],
@@ -178,6 +245,7 @@ class TheThingDaemon:
             "agy": p["antigravity"],
             "media": p["media"],
             "notif": p["notification"],
+            "notif_hist": p.get("notification_history", []),
             "sys": {
                 "cpu": int(round(p["system"]["cpu_percent"])),
                 "ram": int(round(p["system"]["ram_percent"])),
@@ -189,6 +257,10 @@ class TheThingDaemon:
             "layers": p["layers"],
             "weather": p["weather"],
             "bg": p["background"],
+            "conn": conn,
+            "hyd": p["hydration"],
+            "recap": p["recap"],
+            "led": p["led_board"],
             "temp": int(round(p["telemetry"]["cpu_temp_c"])) if p["telemetry"]["cpu_temp_c"] is not None else None,
         }
         return json.dumps(slim, sort_keys=True, separators=(",", ":"))
@@ -252,6 +324,24 @@ class TheThingDaemon:
             notif = self.notifs.get_active(ttl_sec=notif_ttl)
             weather = await self.weather.get()
             background = self.background.update(self.snap, self.fs_watcher.partial_downloads())
+            hyd_enabled = bool(self.cfg.data.get("hydration", {}).get("enabled", True))
+            water = self.hydration.poll(self.snap, enabled=hyd_enabled)
+            hydration_status = self.hydration.status(enabled=hyd_enabled)
+            conn_enabled = bool(self.cfg.data.get("connector", {}).get("enabled", True))
+            recap_enabled = bool(self.cfg.data.get("recap", {}).get("enabled", True))
+            recap = (
+                self.recap.poll(
+                    user_idle=self.snap.user_idle,
+                    screen_locked=self.snap.screen_locked,
+                    system_suspending=self.snap.system_suspending,
+                    now=now,
+                )
+                if recap_enabled
+                else {"active": False, "id": None, "away_sec": 0, "summary": None, "items": []}
+            )
+
+            conn_snap = self.connector.snapshot(enabled=conn_enabled)
+            led_board = self.web_trigger.led_board_state(self.snap, agy, media, connector=conn_snap, now=now)
 
             payload = self.resolver.build_payload(
                 self.cfg,
@@ -263,6 +353,12 @@ class TheThingDaemon:
                 weather,
                 adb_devices=len(self.adb.connected_devices),
                 background=background,
+                connector=conn_snap,
+                water=water,
+                hydration_status=hydration_status,
+                recap=recap,
+                notif_history=self.notifs.recent_history(),
+                led_board=led_board,
             )
 
             if self._sim_override and time.time() < self._sim_until:
@@ -304,6 +400,12 @@ class TheThingDaemon:
             self.dev_hooks.start()
         if self.cfg.data.get("filesystem", {}).get("enabled", True):
             self.fs_watcher.start()
+        if self.cfg.data.get("connector", {}).get("enabled", True):
+            self.connector.start()
+        if self.cfg.data.get("web_trigger", {}).get("enabled", True):
+            self.web_trigger.start()
+        if self.cfg.data.get("cloudflare_relay", {}).get("enabled", True):
+            self.relay_client.start()
 
         if self.cfg.adb_auto_reverse:
             await self.adb.sync_once()
@@ -321,6 +423,9 @@ class TheThingDaemon:
             self.gnome.stop(),
             self.dev_hooks.stop(),
             self.fs_watcher.stop(),
+            self.connector.stop(),
+            self.web_trigger.stop(),
+            self.relay_client.stop(),
             return_exceptions=True,
         )
 

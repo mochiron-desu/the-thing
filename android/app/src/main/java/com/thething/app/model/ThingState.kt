@@ -13,11 +13,90 @@ data class ThingState(
     val antigravity: AntigravityInfo = AntigravityInfo(),
     val media: MediaInfo = MediaInfo(),
     val notification: NotificationInfo? = null,
+    @SerialName("notification_history") val notificationHistory: List<NotifHistoryItem> = emptyList(),
     val system: SystemInfo = SystemInfo(),
     val weather: WeatherInfo? = null,
     val telemetry: TelemetryInfo = TelemetryInfo(),
     val layers: LayersInfo = LayersInfo(),
     val background: BackgroundInfo = BackgroundInfo(),
+    val connector: ConnectorInfo = ConnectorInfo(),
+    val hydration: HydrationInfo = HydrationInfo(),
+    val recap: RecapInfo = RecapInfo(),
+    @SerialName("led_board") val ledBoard: LedBoardInfo = LedBoardInfo(),
+)
+
+@Serializable
+data class LedBoardInfo(
+    val mode: String = "info", // info | alert | off
+    val text: String = "CHILL",
+    @SerialName("alert_id") val alertId: String? = null,
+    val buzzer: Boolean = false,
+)
+
+@Serializable
+data class HydrationInfo(
+    val enabled: Boolean = true,
+    val active: Boolean = false,
+    val slot: String? = null,
+    @SerialName("next_slot") val nextSlot: String? = null,
+    @SerialName("completed_today") val completedToday: Int = 0,
+    @SerialName("total_today") val totalToday: Int = 8,
+    val schedule: List<String> = emptyList(),
+)
+
+@Serializable
+data class RecapInfo(
+    val active: Boolean = false,
+    val id: String? = null,
+    @SerialName("away_sec") val awaySec: Int = 0,
+    val summary: String? = null,
+    val items: List<RecapItem> = emptyList(),
+)
+
+@Serializable
+data class RecapItem(
+    val kind: String = "",
+    val label: String = "",
+    val count: Int = 1,
+    val ts: Double = 0.0,
+)
+
+@Serializable
+data class NotifHistoryItem(
+    val app: String = "",
+    val summary: String = "",
+    @SerialName("is_teams") val isTeams: Boolean = false,
+    val ts: Double = 0.0,
+)
+
+@Serializable
+data class ConnectorInfo(
+    val enabled: Boolean = true,
+    val available: Boolean = false,
+    val health: String = "unavailable",
+    @SerialName("active_node") val activeNode: String? = null,
+    @SerialName("online_count") val onlineCount: Int = 0,
+    @SerialName("total_count") val totalCount: Int = 0,
+    @SerialName("checked_ts") val checkedTs: Double? = null,
+    val nodes: List<ConnectorNode> = emptyList(),
+)
+
+@Serializable
+data class ConnectorNode(
+    val name: String = "",
+    val label: String = "",
+    val os: String = "",
+    val online: Boolean = false,
+    val role: String = "standby",
+    @SerialName("is_main") val isMain: Boolean = false,
+    @SerialName("latency_ms") val latencyMs: Float? = null,
+    @SerialName("cpu_percent") val cpuPercent: Float? = null,
+    val battery: Int? = null,
+    @SerialName("power_plugged") val powerPlugged: Boolean? = null,
+    @SerialName("in_sync") val inSync: Boolean = true,
+    @SerialName("sync_status") val syncStatus: String = "synced",
+    val version: String? = null,
+    @SerialName("last_heartbeat_ts") val lastHeartbeatTs: Double? = null,
 )
 
 @Serializable
@@ -35,11 +114,18 @@ data class BgActivity(
 
 @Serializable
 data class TelemetryInfo(
+    @SerialName("cpu_freq_mhz") val cpuFreqMhz: Float? = null,
     @SerialName("cpu_temp_c") val cpuTempC: Float? = null,
+    @SerialName("ram_available_mb") val ramAvailableMb: Int? = null,
+    @SerialName("disk_percent") val diskPercent: Float = 0f,
+    @SerialName("net_rx_kbps") val netRxKbps: Float = 0f,
+    @SerialName("net_tx_kbps") val netTxKbps: Float = 0f,
+    @SerialName("latency_ms") val latencyMs: Float? = null,
     @SerialName("wifi_connected") val wifiConnected: Boolean = false,
     @SerialName("vpn_connected") val vpnConnected: Boolean = false,
     @SerialName("internet_ok") val internetOk: Boolean = true,
     @SerialName("window_category") val windowCategory: String = "other",
+    @SerialName("user_idle") val userIdle: Boolean = false,
     @SerialName("git_branch") val gitBranch: String? = null,
     @SerialName("git_dirty") val gitDirty: Boolean = false,
     @SerialName("build_status") val buildStatus: String = "idle",
@@ -90,6 +176,8 @@ data class WeatherInfo(
     @SerialName("temp_c") val tempC: Int? = null,
     val city: String? = null,
     @SerialName("is_day") val isDay: Boolean = false,
+    @SerialName("sunrise_min") val sunriseMin: Int? = null,
+    @SerialName("sunset_min") val sunsetMin: Int? = null,
 )
 
 @Serializable
@@ -105,6 +193,7 @@ data class AntigravityInfo(
     @SerialName("active_sessions") val activeSessions: Int = 0,
     @SerialName("current_tool") val currentTool: String? = null,
     val detail: String? = null,
+    val phase: String = "idle",
 )
 
 @Serializable

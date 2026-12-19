@@ -77,6 +77,31 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         ],
         "poll_sec": 2.5,
     },
+    "connector": {
+        "enabled": True,
+        "url": "http://127.0.0.1:8765/api/peer/nodes",
+        "secret_path": "/home/surajwork/Coding/misc/telegram-antigravity-connector/.peer_secret",
+        "poll_sec": 10.0,
+    },
+    "recap": {
+        "enabled": True,
+        "ttl_sec": 14.0,
+    },
+    "web_trigger": {
+        "enabled": True,
+        "host": "127.0.0.1",
+        "port": 27191,
+        "default_ttl_sec": 14.0,
+        "per_ip_limit": 2,
+        "per_ip_window_sec": 30.0,
+        "global_cooldown_sec": 6.0,
+        "allowed_origins": [
+            "https://mochiron-desu.github.io",
+            "http://localhost",
+            "http://127.0.0.1",
+        ],
+        "shared_secret": "",
+    },
 }
 
 

@@ -1,16 +1,24 @@
 package com.thething.app.ui
 
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Bitmap
-import android.media.AudioManager
-import android.media.RingtoneManager
-import android.media.ToneGenerator
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,6 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,11 +79,14 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.thething.app.audio.RetroSfx
 import com.thething.app.engine.PixelBuffer
 import com.thething.app.engine.Room
+import com.thething.app.engine.RoomProp
 import com.thething.app.engine.SceneBrain
 import com.thething.app.engine.drawCharacter
 import com.thething.app.model.ConnectionStatus
+import com.thething.app.model.RecapInfo
 import com.thething.app.model.ThingCustomization
 import com.thething.app.model.ThingState
 import kotlinx.coroutines.delay
@@ -88,11 +100,18 @@ fun ThingScreen(
     onSendCommand: (String) -> Unit,
     onSleepDimChanged: (Boolean) -> Unit = {},
 ) {
+    val context = LocalContext.current
     var showCustomizer by remember { mutableStateOf(false) }
+    var activeInspector by remember { mutableStateOf<InspectorKind?>(null) }
+    var cachedRecap by remember { mutableStateOf<RecapInfo?>(null) }
     var shiftTick by remember { mutableIntStateOf(0) }
     var frameTick by remember { mutableIntStateOf(0) }
     var tapWakeNonce by remember { mutableIntStateOf(0) }
     var tapWakeActive by remember { mutableStateOf(false) }
+
+    if (state.recap.active) {
+        cachedRecap = state.recap
+    }
 
     val activeState = customization.previewState ?: state.primaryState
 
@@ -105,13 +124,17 @@ fun ThingScreen(
     }
 
     val isDisconnected = connection != ConnectionStatus.CONNECTED && customization.previewState == null
-    val isUrgentTrigger = activeState in listOf("on_call", "approval_needed", "teams_notif") ||
+    val isLedAlert = state.ledBoard.mode == "alert" && customization.previewState == null
+    val isUrgentTrigger = activeState in listOf("on_call", "approval_needed", "water_reminder", "teams_notif") ||
         state.notification != null ||
         state.layers.reaction != null ||
-        state.layers.overlay != "none"
+        state.layers.overlay != "none" ||
+        state.recap.active ||
+        isLedAlert
     val isSleeping = activeState == "sleeping" || state.system.screenLocked || state.layers.base == "sleeping"
     val hasActiveTrigger = (!isDisconnected && (!isSleeping || isUrgentTrigger)) ||
         showCustomizer ||
+        activeInspector != null ||
         tapWakeActive
     val shouldDimScreen = !hasActiveTrigger
     val dimAlpha by animateFloatAsState(
@@ -127,10 +150,46 @@ fun ThingScreen(
 
     val room = remember { Room(216, 100) }
     val brain = remember { SceneBrain(room) }
-    val resolvedTheme = room.resolveTheme(customization.roomTheme)
+    var minuteOfDay by remember { mutableIntStateOf(room.currentMinuteOfDay()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            minuteOfDay = room.currentMinuteOfDay()
+        }
+    }
+    val bakeTimeBucket = minuteOfDay / 5
+    val currentSunriseMin = state.weather?.sunriseMin
+    val currentSunsetMin = state.weather?.sunsetMin
+    val resolvedTheme = room.resolveTheme(
+        customization.roomTheme,
+        minuteOfDay,
+        currentSunriseMin ?: 390,
+        currentSunsetMin ?: 1095,
+    )
 
-    val bakedLit = remember(resolvedTheme) { room.bake(lit = true, theme = resolvedTheme) }
-    val bakedNight = remember(resolvedTheme) { room.bake(lit = false, theme = resolvedTheme) }
+    var currentWeatherCond by remember { mutableStateOf(state.weather?.condition ?: "clear") }
+    currentWeatherCond = state.weather?.condition ?: "clear"
+
+    val bakedLit = remember(resolvedTheme, bakeTimeBucket, currentWeatherCond, currentSunriseMin, currentSunsetMin) {
+        room.bake(
+            lit = true,
+            theme = resolvedTheme,
+            minuteOfDay = bakeTimeBucket * 5,
+            weather = currentWeatherCond,
+            sunriseMin = currentSunriseMin,
+            sunsetMin = currentSunsetMin,
+        )
+    }
+    val bakedNight = remember(resolvedTheme, bakeTimeBucket, currentWeatherCond, currentSunriseMin, currentSunsetMin) {
+        room.bake(
+            lit = false,
+            theme = resolvedTheme,
+            minuteOfDay = bakeTimeBucket * 5,
+            weather = currentWeatherCond,
+            sunriseMin = currentSunriseMin,
+            sunsetMin = currentSunsetMin,
+        )
+    }
     val frameBuf = remember { PixelBuffer(room.w, room.h) }
     val bitmap = remember { Bitmap.createBitmap(room.w, room.h, Bitmap.Config.ARGB_8888) }
 
@@ -146,9 +205,6 @@ fun ThingScreen(
 
     var currentHasNotif by remember { mutableStateOf(state.notification != null) }
     currentHasNotif = state.notification != null
-
-    var currentWeatherCond by remember { mutableStateOf(state.weather?.condition ?: "clear") }
-    currentWeatherCond = state.weather?.condition ?: "clear"
 
     var currentPalette by remember { mutableStateOf(palette) }
     currentPalette = palette
@@ -166,17 +222,57 @@ fun ThingScreen(
         com.thething.app.model.BackgroundInfo()
     }
 
-    // 30fps pixel engine loop
-    LaunchedEffect(resolvedTheme) {
+    var currentConnector by remember { mutableStateOf(state.connector) }
+    currentConnector = if (connection == ConnectionStatus.CONNECTED) {
+        state.connector
+    } else {
+        com.thething.app.model.ConnectorInfo()
+    }
+
+    var currentLedBoard by remember { mutableStateOf(state.ledBoard) }
+    currentLedBoard = if (connection == ConnectionStatus.CONNECTED && customization.previewState == null) {
+        state.ledBoard
+    } else {
+        com.thething.app.model.LedBoardInfo()
+    }
+
+    val latestShouldDim by rememberUpdatedState(shouldDimScreen)
+    val latestTapWakeActive by rememberUpdatedState(tapWakeActive)
+    val latestInspectorOpen by rememberUpdatedState(activeInspector != null)
+    val latestMinuteOfDay by rememberUpdatedState(minuteOfDay)
+    val latestSunriseMin by rememberUpdatedState(currentSunriseMin)
+    val latestSunsetMin by rememberUpdatedState(currentSunsetMin)
+
+    // Adaptive pixel engine loop: 30 FPS active, ~12.5 FPS thermally throttled, ~1.5 FPS dimmed
+    LaunchedEffect(Unit) {
         var t = 0f
         var lastNs = System.nanoTime()
+        var isPhoneWarm = false
+        var lastThermalCheckMs = 0L
+
         while (true) {
             val nowNs = System.nanoTime()
-            val dt = ((nowNs - lastNs) / 1_000_000_000f).coerceIn(0.001f, 0.1f)
+            val rawDt = (nowNs - lastNs) / 1_000_000_000f
             lastNs = nowNs
-            t += dt
+            val dimmed = latestShouldDim
+            val dt = if (dimmed) rawDt.coerceIn(0.01f, 0.25f) else rawDt.coerceIn(0.001f, 0.1f)
+            t += rawDt.coerceIn(0.001f, 0.8f)
+
+            val nowMs = nowNs / 1_000_000L
+            if (!dimmed && nowMs - lastThermalCheckMs >= 5_000L) {
+                lastThermalCheckMs = nowMs
+                isPhoneWarm = isDeviceThermallyWarm(context)
+            }
 
             val lyr = currentLayers
+            val curMin = latestMinuteOfDay
+            val curRise = latestSunriseMin
+            val curSet = latestSunsetMin
+            val curTheme = room.resolveTheme(customization.roomTheme, curMin, curRise ?: 390, curSet ?: 1095)
+            brain.env.connectorAvailable = currentConnector.available
+            brain.env.connectorNodes = currentConnector.nodes
+            brain.env.ledMode = currentLedBoard.mode
+            brain.env.ledText = currentLedBoard.text
             brain.update(
                 dt = dt,
                 t = t,
@@ -194,15 +290,25 @@ fun ThingScreen(
                 baseLayer = lyr.base,
                 bgActive = currentBackground.active,
                 bgActivities = currentBackground.activities,
+                reaction = lyr.reaction,
+                minuteOfDay = curMin,
+                sunriseMin = curRise,
+                sunsetMin = curSet,
             )
             frameBuf.copyFrom(if (brain.env.lampOn) bakedLit else bakedNight)
-            room.drawDynamic(frameBuf, t, brain.env, resolvedTheme)
+            room.drawDynamic(frameBuf, t, brain.env, curTheme, curMin, curRise, curSet)
             drawCharacter(frameBuf, brain.rig, currentPalette, currentAccessory, t)
             room.drawCarry(frameBuf, brain.rig, brain.env)
 
             bitmap.setPixels(frameBuf.data, 0, room.w, 0, 0, room.w, room.h)
             frameTick++
-            delay(33L)
+
+            val frameDelayMs = when {
+                dimmed -> 650L // ~1.5 FPS gentle breathing in OLED-dimmed mode
+                isPhoneWarm && !latestTapWakeActive && !latestInspectorOpen -> 80L // ~12.5 FPS thermal step-down
+                else -> 33L // 30 FPS active interaction
+            }
+            delay(frameDelayMs)
         }
     }
 
@@ -225,6 +331,7 @@ fun ThingScreen(
     val badgeColor = when (activeState) {
         "on_call" -> Color(0xFFEF4444)
         "approval_needed" -> Color(0xFFF59E0B)
+        "water_reminder" -> Color(0xFF38BDF8)
         "teams_notif" -> Color(0xFF818CF8)
         "working" -> Color(0xFF10B981)
         "media" -> palette.accent
@@ -233,16 +340,47 @@ fun ThingScreen(
         else -> palette.accent
     }
 
-    val moodLabel = when {
+    // Read frameTick so transient speech / idle auto-fade updates smoothly with SceneBrain
+    @Suppress("UNUSED_VARIABLE")
+    val bubbleSyncTick = frameTick
+    val isUrgentAlertState = activeState in listOf("on_call", "approval_needed", "water_reminder", "teams_notif")
+    val showAwayRecapBubble = customization.previewState == null &&
+        connection == ConnectionStatus.CONNECTED &&
+        !isUrgentAlertState &&
+        brain.transientSpeech == null &&
+        state.recap.active &&
+        !state.recap.summary.isNullOrBlank()
+
+    val moodLabel: String? = when {
         customization.previewState != null -> "PREVIEW: ${customization.previewState.uppercase()}"
         connection != ConnectionStatus.CONNECTED -> "Waiting for ADB bridge..."
+        isUrgentAlertState -> brain.moodTextFor(activeState, state.moodText, currentMediaPlaying) ?: state.moodText
+        brain.transientSpeech != null -> brain.transientSpeech
+        showAwayRecapBubble -> state.recap.summary
         else -> brain.moodTextFor(activeState, state.moodText, currentMediaPlaying)
     }
+    val bubbleBorderColor = if (showAwayRecapBubble) Color(0xFF34D399) else badgeColor
 
-    val context = LocalContext.current
     var lastAlertNotifKey by remember { mutableStateOf<String?>(null) }
+    var lastLedAlertId by remember { mutableStateOf<String?>(null) }
+    var lastReactionId by remember { mutableStateOf<String?>(null) }
+    var lastConfetti by remember { mutableStateOf(false) }
+    var lastStateForSfx by remember { mutableStateOf<String?>(null) }
+    var lastConnForSfx by remember { mutableStateOf<ConnectionStatus?>(null) }
 
-    // Sound alert on incoming notification (once per distinct notification)
+    // 8-bit connect / disconnect chirp
+    LaunchedEffect(connection, customization.soundAlerts) {
+        val prev = lastConnForSfx
+        lastConnForSfx = connection
+        if (prev == null || prev == connection || !customization.soundAlerts) return@LaunchedEffect
+        when (connection) {
+            ConnectionStatus.CONNECTED -> RetroSfx.playConnect()
+            ConnectionStatus.DISCONNECTED -> if (prev == ConnectionStatus.CONNECTED) RetroSfx.playDisconnect()
+            else -> {}
+        }
+    }
+
+    // 8-bit alert on incoming notification (once per distinct notification)
     LaunchedEffect(state.notification, connection, customization.soundAlerts) {
         val n = state.notification
         if (n == null) {
@@ -252,33 +390,77 @@ fun ThingScreen(
         val key = "${n.app}|${n.summary}"
         if (key != lastAlertNotifKey && connection == ConnectionStatus.CONNECTED && customization.soundAlerts) {
             lastAlertNotifKey = key
-            try {
-                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                RingtoneManager.getRingtone(context, uri)?.play()
-            } catch (_: Exception) {
-                // Ignore if device audio is unavailable
+            RetroSfx.playNotification()
+        }
+    }
+
+    // 8-bit brief buzzer when remote web alert arrives
+    LaunchedEffect(state.ledBoard, connection, customization.soundAlerts) {
+        val lb = state.ledBoard
+        if (lb.mode != "alert" || lb.alertId.isNullOrEmpty()) {
+            return@LaunchedEffect
+        }
+        if (lb.alertId != lastLedAlertId && connection == ConnectionStatus.CONNECTED) {
+            lastLedAlertId = lb.alertId
+            if (lb.buzzer && customization.soundAlerts) {
+                RetroSfx.playBuzzer()
             }
         }
     }
 
-    // Distinct chime repeating every 5s while user input / approval is required
+    // 8-bit fanfare / SFX on confetti & discrete reaction events
+    LaunchedEffect(state.layers.reaction, state.layers.environment.confetti, connection, customization.soundAlerts) {
+        val canPlay = connection == ConnectionStatus.CONNECTED && customization.soundAlerts
+        val confetti = state.layers.environment.confetti
+        if (confetti && !lastConfetti && canPlay) {
+            RetroSfx.playConfetti()
+        }
+        lastConfetti = confetti
+
+        val rx = state.layers.reaction
+        if (rx == null || rx.id.isEmpty() || rx.id == lastReactionId) return@LaunchedEffect
+        lastReactionId = rx.id
+        if (!canPlay) return@LaunchedEffect
+
+        when (rx.type) {
+            "build.succeeded", "test.passed", "power.full", "agent.completed" -> if (!confetti) RetroSfx.playConfetti()
+            "build.failed", "test.failed", "agent.failed", "wifi.disconnected", "adb.unauthorized", "node.offline" -> RetroSfx.playError()
+            "fs.download_complete", "fs.new_music", "fs.new_image", "fs.file_created" -> RetroSfx.playItemPickup()
+            "usb.attached", "adb.connected", "node.online" -> RetroSfx.playConnect()
+            "node.failover" -> RetroSfx.playNotification()
+        }
+    }
+
+    // 8-bit state transition chimes (call, overheated, sleep, wake)
+    LaunchedEffect(activeState, connection, customization.soundAlerts) {
+        val prev = lastStateForSfx
+        lastStateForSfx = activeState
+        val canPlay = connection == ConnectionStatus.CONNECTED || customization.previewState != null
+        if (prev == null || prev == activeState || !canPlay || !customization.soundAlerts) return@LaunchedEffect
+        when {
+            activeState == "on_call" -> RetroSfx.playCall()
+            activeState == "overheated" -> RetroSfx.playOverheated()
+            activeState == "sleeping" -> RetroSfx.playSleep()
+            prev == "sleeping" && activeState !in listOf("approval_needed", "water_reminder", "teams_notif") -> RetroSfx.playWake()
+        }
+    }
+
+    // Distinct 8-bit chime repeating every 5s while user input / approval or water break is active
     LaunchedEffect(activeState, connection, customization.soundAlerts) {
         val isApproval = activeState == "approval_needed"
-        val canPlay = connection == ConnectionStatus.CONNECTED || customization.previewState == "approval_needed"
-        while (isApproval && canPlay && customization.soundAlerts) {
-            try {
-                val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 85)
-                tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 320)
-                delay(400L)
-                tg.release()
-            } catch (_: Exception) {
-                // Ignore if ToneGenerator fails
-            }
-            delay(4_600L)
+        val isWater = activeState == "water_reminder"
+        val canPlay = connection == ConnectionStatus.CONNECTED || customization.previewState in listOf("approval_needed", "water_reminder")
+        while ((isApproval || isWater) && canPlay && customization.soundAlerts) {
+            if (isApproval) RetroSfx.playApproval() else RetroSfx.playWaterReminder()
+            delay(5_000L)
         }
     }
 
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    val latestState by rememberUpdatedState(state)
+    val latestCustomization by rememberUpdatedState(customization)
+    val latestOnSendCommand by rememberUpdatedState(onSendCommand)
 
     Box(
         modifier = Modifier
@@ -286,14 +468,74 @@ fun ThingScreen(
             .background(Color.Black)
             .offset { oledOffset },
     ) {
-        // Crisp Pixel Buffer Canvas
+        // Crisp Pixel Buffer Canvas with virtual-coordinate physical prop hotspots
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    detectTapGestures {
+                    detectTapGestures { offset ->
                         tapWakeNonce++
-                        brain.triggerTapHappy()
+                        val curState = latestState
+                        val curCustom = latestCustomization
+                        val vx = if (size.width > 0) (offset.x / size.width.toFloat()) * room.w else 108f
+                        val vy = if (size.height > 0) (offset.y / size.height.toFloat()) * room.h else 50f
+                        val prop = room.hitTestProp(vx, vy)
+
+                        when (prop) {
+                            RoomProp.MESH_MONITOR -> {
+                                brain.onPropTapped(prop, vx, vy)
+                                activeInspector = InspectorKind.MESH
+                                if (curCustom.soundAlerts) RetroSfx.playPropTap()
+                            }
+                            RoomProp.LAPTOP -> {
+                                brain.onPropTapped(prop, vx, vy)
+                                activeInspector = InspectorKind.LAPTOP
+                                if (curCustom.soundAlerts) RetroSfx.playPropTap()
+                            }
+                            RoomProp.PHONE_STAND -> {
+                                brain.onPropTapped(prop, vx, vy)
+                                activeInspector = InspectorKind.NOTIFICATIONS
+                                if (curCustom.soundAlerts) RetroSfx.playPropTap()
+                            }
+                            RoomProp.WATER_BOTTLE -> {
+                                brain.onPropTapped(prop, vx, vy)
+                                activeInspector = InspectorKind.HYDRATION
+                                if (curCustom.soundAlerts) RetroSfx.playPropTap()
+                            }
+                            RoomProp.DESK_LAMP -> {
+                                brain.onPropTapped(prop, vx, vy)
+                                if (curCustom.soundAlerts) RetroSfx.playLampToggle(brain.env.lampOn)
+                            }
+                            RoomProp.DESK_TOY -> {
+                                brain.onPropTapped(prop, vx, vy)
+                                if (curCustom.soundAlerts) RetroSfx.playToySqueak()
+                            }
+                            RoomProp.CHAI_MUG -> {
+                                brain.onPropTapped(prop, vx, vy)
+                                if (curCustom.soundAlerts) RetroSfx.playChaiSip()
+                            }
+                            RoomProp.GUITAR -> {
+                                brain.onPropTapped(prop, vx, vy)
+                                if (curCustom.soundAlerts) RetroSfx.playGuitarStrum()
+                            }
+                            RoomProp.LED_BOARD -> {
+                                val wasAlert = curState.ledBoard.mode == "alert" && curCustom.previewState == null
+                                brain.onPropTapped(prop, vx, vy)
+                                if (wasAlert) {
+                                    latestOnSendCommand("""{"cmd":"dismiss_led_alert"}""")
+                                }
+                                if (curCustom.soundAlerts) RetroSfx.playPropTap()
+                            }
+                            null -> {
+                                if (curState.primaryState == "water_reminder" && curCustom.previewState == null) {
+                                    latestOnSendCommand("""{"cmd":"dismiss_water"}""")
+                                    if (curCustom.soundAlerts) RetroSfx.playWaterGulp()
+                                } else {
+                                    brain.triggerTapHappy(vx, vy)
+                                    if (curCustom.soundAlerts) RetroSfx.playTapHappy()
+                                }
+                            }
+                        }
                     }
                 },
         ) {
@@ -324,14 +566,39 @@ fun ThingScreen(
                     connection = connection,
                     badgeColor = badgeColor,
                 )
+                val canDismissBubble = customization.previewState == null &&
+                    (state.notification != null || state.primaryState == "water_reminder" || showAwayRecapBubble)
+                val onDismissBubble = {
+                    when {
+                        state.notification != null -> onSendCommand("""{"cmd":"dismiss_notif"}""")
+                        state.primaryState == "water_reminder" -> {
+                            onSendCommand("""{"cmd":"dismiss_water"}""")
+                            if (customization.soundAlerts) RetroSfx.playWaterGulp()
+                        }
+                        showAwayRecapBubble -> onSendCommand("""{"cmd":"dismiss_recap"}""")
+                    }
+                }
+                val onBubbleClick: (() -> Unit)? = if (showAwayRecapBubble) {
+                    { activeInspector = InspectorKind.RECAP }
+                } else null
                 if (isLandscape) {
-                    SpeechBubble(
-                        text = moodLabel,
-                        borderColor = badgeColor,
-                        showDismiss = state.notification != null && customization.previewState == null,
-                        onDismiss = { onSendCommand("""{"cmd":"dismiss_notif"}""") },
-                        modifier = Modifier.widthIn(max = 260.dp),
-                    )
+                    AnimatedVisibility(
+                        visible = moodLabel != null,
+                        enter = fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.94f),
+                        exit = fadeOut(tween(240)) + scaleOut(tween(240), targetScale = 0.94f),
+                    ) {
+                        SpeechBubble(
+                            text = moodLabel ?: "",
+                            borderColor = bubbleBorderColor,
+                            showDismiss = canDismissBubble,
+                            onDismiss = onDismissBubble,
+                            onClick = onBubbleClick,
+                            modifier = Modifier.widthIn(max = 285.dp),
+                        )
+                    }
+                    if (state.primaryState == "water_reminder" && customization.previewState == null) {
+                        WaterActionChip(onClick = onDismissBubble)
+                    }
                 }
             }
 
@@ -347,16 +614,46 @@ fun ThingScreen(
             }
 
             if (!isLandscape) {
-                SpeechBubble(
-                    text = moodLabel,
-                    borderColor = badgeColor,
-                    showDismiss = state.notification != null && customization.previewState == null,
-                    onDismiss = { onSendCommand("""{"cmd":"dismiss_notif"}""") },
+                val canDismissPortrait = customization.previewState == null &&
+                    (state.notification != null || state.primaryState == "water_reminder" || showAwayRecapBubble)
+                val dismissPortrait = {
+                    when {
+                        state.notification != null -> onSendCommand("""{"cmd":"dismiss_notif"}""")
+                        state.primaryState == "water_reminder" -> {
+                            onSendCommand("""{"cmd":"dismiss_water"}""")
+                            if (customization.soundAlerts) RetroSfx.playWaterGulp()
+                        }
+                        showAwayRecapBubble -> onSendCommand("""{"cmd":"dismiss_recap"}""")
+                    }
+                }
+                val onPortraitBubbleClick: (() -> Unit)? = if (showAwayRecapBubble) {
+                    { activeInspector = InspectorKind.RECAP }
+                } else null
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 54.dp)
-                        .widthIn(max = 300.dp),
-                )
+                        .padding(top = 54.dp),
+                ) {
+                    AnimatedVisibility(
+                        visible = moodLabel != null,
+                        enter = fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.94f),
+                        exit = fadeOut(tween(240)) + scaleOut(tween(240), targetScale = 0.94f),
+                    ) {
+                        SpeechBubble(
+                            text = moodLabel ?: "",
+                            borderColor = bubbleBorderColor,
+                            showDismiss = canDismissPortrait,
+                            onDismiss = dismissPortrait,
+                            onClick = onPortraitBubbleClick,
+                            modifier = Modifier.widthIn(max = 310.dp),
+                        )
+                    }
+                    if (state.primaryState == "water_reminder" && customization.previewState == null) {
+                        WaterActionChip(onClick = dismissPortrait)
+                    }
+                }
             }
 
             if (isLandscape) {
@@ -370,10 +667,18 @@ fun ThingScreen(
                     )
                 }
                 if (customization.showVitals && connection == ConnectionStatus.CONNECTED) {
-                    VitalsText(
-                        state = state,
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.align(Alignment.BottomStart),
-                    )
+                    ) {
+                        if (currentConnector.available && currentConnector.nodes.isNotEmpty()) {
+                            ConnectorNodesBar(
+                                connector = currentConnector,
+                                onClick = { activeInspector = InspectorKind.MESH },
+                            )
+                        }
+                        VitalsText(state = state)
+                    }
                 }
                 if (state.media.title != null || activeState == "media") {
                     MediaBar(
@@ -405,14 +710,34 @@ fun ThingScreen(
                         ActivityTicker(background = currentBackground, accentColor = palette.accent)
                     }
                     if (customization.showVitals && connection == ConnectionStatus.CONNECTED) {
+                        if (currentConnector.available && currentConnector.nodes.isNotEmpty()) {
+                            ConnectorNodesBar(
+                                connector = currentConnector,
+                                onClick = { activeInspector = InspectorKind.MESH },
+                            )
+                        }
                         VitalsText(state = state)
                     }
                 }
             }
         }
 
-        if (activeState == "approval_needed") {
-            ApprovalBorderGlow(color = badgeColor)
+        if (activeState == "approval_needed" || activeState == "water_reminder" || isLedAlert) {
+            ApprovalBorderGlow(color = if (isLedAlert) Color(0xFFEF4444) else badgeColor)
+        }
+
+        activeInspector?.let { kind ->
+            RoomInspectorOverlay(
+                kind = kind,
+                state = state,
+                cachedRecap = cachedRecap,
+                connection = connection,
+                accentColor = palette.accent,
+                isLandscape = isLandscape,
+                onSendCommand = onSendCommand,
+                onPlayGulp = { if (customization.soundAlerts) RetroSfx.playWaterGulp() },
+                onDismiss = { activeInspector = null },
+            )
         }
 
         if (dimAlpha > 0.005f) {
@@ -440,24 +765,29 @@ private fun StatusPill(
     badgeColor: Color,
     modifier: Modifier = Modifier,
 ) {
+    val isOnCall = activeState == "on_call"
+    val pillBg = if (isOnCall) Color(0xE6281016) else Color(0xD9111622)
+    val pillBorder = if (isOnCall) Color(0xFFEF4444).copy(alpha = 0.8f) else badgeColor.copy(alpha = 0.5f)
+    val dotColor = when {
+        connection == ConnectionStatus.DISCONNECTED -> Color(0xFFEF4444)
+        connection == ConnectionStatus.CONNECTING -> Color(0xFFF59E0B)
+        isOnCall -> Color(0xFFEF4444)
+        else -> Color(0xFF22C55E)
+    }
+
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = modifier
             .clip(RoundedCornerShape(20.dp))
-            .background(Color(0xD9111622))
-            .border(1.dp, badgeColor.copy(alpha = 0.5f), RoundedCornerShape(20.dp))
+            .background(pillBg)
+            .border(1.dp, pillBorder, RoundedCornerShape(20.dp))
             .padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
-        val connColor = when (connection) {
-            ConnectionStatus.CONNECTED -> Color(0xFF22C55E)
-            ConnectionStatus.CONNECTING -> Color(0xFFF59E0B)
-            ConnectionStatus.DISCONNECTED -> Color(0xFFEF4444)
-        }
         Box(
             modifier = Modifier
                 .size(8.dp)
                 .clip(CircleShape)
-                .background(connColor),
+                .background(dotColor),
         )
         Spacer(Modifier.width(8.dp))
         Text(
@@ -476,6 +806,7 @@ private fun SpeechBubble(
     borderColor: Color,
     showDismiss: Boolean,
     onDismiss: () -> Unit,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Box(
@@ -483,6 +814,7 @@ private fun SpeechBubble(
             .clip(RoundedCornerShape(14.dp))
             .background(Color(0xEB151B28))
             .border(1.dp, borderColor.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -574,6 +906,29 @@ private fun MediaBar(
                 Icon(Icons.Default.SkipNext, null, tint = Color(0xFFCBD5E1), modifier = Modifier.size(16.dp))
             }
         }
+    }
+}
+
+@Composable
+private fun WaterActionChip(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFF0284C7))
+            .border(1.dp, Color(0xFF7DD3FC), RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = "✓ DRANK WATER",
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 11.sp,
+            color = Color.White,
+        )
     }
 }
 
@@ -672,6 +1027,53 @@ private fun ActivityTicker(
 }
 
 @Composable
+private fun ConnectorNodesBar(
+    connector: com.thething.app.model.ConnectorInfo,
+    onClick: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0x990A0D14))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = "MESH",
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 9.sp,
+            color = Color(0xFF38BDF8),
+        )
+        connector.nodes.forEach { node ->
+            val dotColor = if (node.online) Color(0xFF22C55E) else Color(0xFFEF4444)
+            val mainStar = if (node.isMain) "★" else ""
+            val ping = node.latencyMs?.let { if (it > 0f) " ${it.toInt()}ms" else "" } ?: ""
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(
+                    text = "${node.name}$mainStar$ping",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    color = if (node.online) Color(0xFFE2E8F0) else Color(0xFFFCA5A5),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun VitalsText(
     state: ThingState,
     modifier: Modifier = Modifier,
@@ -694,4 +1096,20 @@ private fun VitalsText(
             .background(Color(0x990A0D14))
             .padding(horizontal = 8.dp, vertical = 4.dp),
     )
+}
+
+private fun isDeviceThermallyWarm(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE) {
+            return true
+        }
+    }
+    return try {
+        val batt = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val tenthsC = batt?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+        tenthsC >= 390 // 39.0 C
+    } catch (_: Exception) {
+        false
+    }
 }

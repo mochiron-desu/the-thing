@@ -7,6 +7,7 @@ from daemon.config import ConfigStore
 from daemon.events import EventBus, NormalizedEvent
 from daemon.telemetry import DerivedStateTracker, TelemetrySnapshot
 from daemon.watchers.antigravity import AntigravityStatus
+from daemon.watchers.hydration import WaterReminder
 from daemon.watchers.media import MediaStatus
 from daemon.watchers.notifications import NotificationEvent
 from daemon.watchers.weather import WeatherStatus
@@ -36,6 +37,12 @@ class LayeredStateResolver:
         weather: Optional[WeatherStatus] = None,
         adb_devices: int = 0,
         background: Optional[List[Dict[str, Any]]] = None,
+        connector: Optional[Dict[str, Any]] = None,
+        water: Optional[WaterReminder] = None,
+        hydration_status: Optional[Dict[str, Any]] = None,
+        recap: Optional[Dict[str, Any]] = None,
+        notif_history: Optional[List[Dict[str, Any]]] = None,
+        led_board: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         now = time.time()
         high_cpu = float(cfg.data["system"].get("high_cpu_threshold", 80.0))
@@ -55,6 +62,9 @@ class LayeredStateResolver:
         elif snap.screen_locked or snap.system_suspending:
             primary = "sleeping"
             mood = "Laptop locked... zzz"
+        elif water is not None:
+            primary = "water_reminder"
+            mood = water.mood_text
         elif agy.state == "working":
             primary = "working"
             mood = agy.detail or "Antigravity is cooking..."
@@ -96,6 +106,8 @@ class LayeredStateResolver:
             candidate_base = "call"
         elif agy.state == "approval_needed":
             candidate_base = "approval"
+        elif water is not None:
+            candidate_base = "water"
         elif snap.build_status == "running":
             candidate_base = "build_running"
         elif snap.test_status == "running":
@@ -115,7 +127,7 @@ class LayeredStateResolver:
         else:
             candidate_base = "idle"
 
-        urgent = candidate_base in ("call", "approval", "sleeping")
+        urgent = candidate_base in ("call", "approval", "sleeping", "water")
         if urgent or candidate_base == self._last_base or (now - self._last_base_ts) >= 2.0:
             self._last_base = candidate_base
             self._last_base_ts = now
@@ -212,6 +224,7 @@ class LayeredStateResolver:
                 if notif
                 else None
             ),
+            "notification_history": notif_history or [],
             "system": {
                 "cpu_percent": snap.cpu_percent,
                 "ram_percent": snap.ram_percent,
@@ -282,12 +295,62 @@ class LayeredStateResolver:
                 "reaction": reaction_obj,
             },
             "background": {"active": bg_active, "activities": bg_list},
+            "connector": connector
+            or {
+                "enabled": True,
+                "available": False,
+                "health": "unavailable",
+                "active_node": None,
+                "online_count": 0,
+                "total_count": 0,
+                "checked_ts": None,
+                "nodes": [],
+            },
+            "hydration": hydration_status
+            or (
+                {
+                    "enabled": True,
+                    "active": True,
+                    "slot": water.slot,
+                    "next_slot": None,
+                    "completed_today": water.completed_today,
+                    "total_today": water.total_today,
+                    "schedule": [],
+                }
+                if water
+                else {
+                    "enabled": True,
+                    "active": False,
+                    "slot": None,
+                    "next_slot": None,
+                    "completed_today": 0,
+                    "total_today": 0,
+                    "schedule": [],
+                }
+            ),
+            "recap": recap
+            or {
+                "active": False,
+                "id": None,
+                "away_sec": 0,
+                "summary": None,
+                "items": [],
+            },
+            "led_board": led_board
+            or {
+                "mode": "info",
+                "text": "CHILL",
+                "alert_id": None,
+                "buzzer": False,
+            },
             "weather": (
                 {
                     "condition": weather.condition,
                     "temp_c": weather.temp_c,
                     "city": weather.city,
                     "is_day": weather.is_day,
+                    "sunrise_min": weather.sunrise_min,
+                    "sunset_min": weather.sunset_min,
                 }
                 if weather
                 else None
