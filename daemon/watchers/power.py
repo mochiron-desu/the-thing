@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Optional
@@ -25,6 +26,7 @@ class PowerAndSessionWatcher:
         self._last_plugged: Optional[bool] = None
         self._last_full_notified = False
         self.system_suspending: bool = False
+        self.session_locked: bool = False
         self._battery_path = self._find_battery_sysfs()
 
     def apply_to(self, snap: TelemetrySnapshot) -> None:
@@ -131,16 +133,36 @@ class PowerAndSessionWatcher:
         elif pct < 95:
             self._last_full_notified = False
 
+    def _set_session_locked(self, locked: bool) -> None:
+        val = bool(locked)
+        if val != self.session_locked:
+            self.session_locked = val
+            self.bus.emit(
+                NormalizedEvent(
+                    type="logind.session_locked" if val else "logind.session_unlocked",
+                    source="logind",
+                    priority=75,
+                    ttl_sec=4.0,
+                    data={"locked": val},
+                )
+            )
+            if self.health:
+                self.health.event_count += 1
+
     async def _dbus_loop(self) -> None:
         backoff = 2.0
+        uid = os.getuid()
         while True:
             try:
                 from dbus_next.aio import MessageBus
                 from dbus_next.constants import BusType
 
                 self._sys_bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+                mgr = None
+                watched_session_path: Optional[str] = None
+                watched_session_iface = None
 
-                # Subscribe to logind PrepareForSleep / PrepareForShutdown
+                # Subscribe to logind PrepareForSleep / PrepareForShutdown + graphical Session Lock/Unlock/LockedHint
                 try:
                     intro = await self._sys_bus.introspect("org.freedesktop.login1", "/org/freedesktop/login1")
                     obj = self._sys_bus.get_proxy_object("org.freedesktop.login1", "/org/freedesktop/login1", intro)
@@ -178,8 +200,69 @@ class PowerAndSessionWatcher:
                 except Exception as exc:
                     log.debug("logind signal setup skipped: %s", exc)
 
+                async def sync_logind_session() -> None:
+                    nonlocal watched_session_path, watched_session_iface
+                    if self._sys_bus is None or mgr is None:
+                        return
+                    try:
+                        if watched_session_iface is not None:
+                            locked_hint = bool(await watched_session_iface.get_locked_hint())
+                            self._set_session_locked(locked_hint)
+                            return
+
+                        sessions = await mgr.call_list_sessions()
+                        chosen_path: Optional[str] = None
+                        for _sid, s_uid, _user, seat, s_path in sessions:
+                            if int(s_uid) == uid and seat:
+                                chosen_path = str(s_path)
+                                break
+                        if not chosen_path:
+                            return
+
+                        s_intro = await self._sys_bus.introspect("org.freedesktop.login1", chosen_path)
+                        s_obj = self._sys_bus.get_proxy_object("org.freedesktop.login1", chosen_path, s_intro)
+                        s_iface = s_obj.get_interface("org.freedesktop.login1.Session")
+                        s_iface.on_lock(lambda: self._set_session_locked(True))
+                        s_iface.on_unlock(lambda: self._set_session_locked(False))
+                        try:
+                            props_iface = s_obj.get_interface("org.freedesktop.DBus.Properties")
+
+                            def on_props_changed(iface_name: str, changed: dict, _invalidated: list) -> None:
+                                if iface_name == "org.freedesktop.login1.Session" and "LockedHint" in changed:
+                                    variant = changed["LockedHint"]
+                                    raw_val = getattr(variant, "value", variant)
+                                    self._set_session_locked(bool(raw_val))
+
+                            props_iface.on_properties_changed(on_props_changed)
+                        except Exception:
+                            pass
+
+                        watched_session_path = chosen_path
+                        watched_session_iface = s_iface
+                        self._set_session_locked(bool(await s_iface.get_locked_hint()))
+                        log.info("Attached to logind session %s (locked=%s)", watched_session_path, self.session_locked)
+                    except Exception as exc:
+                        log.debug("logind session sync failed, will retry: %s", exc)
+                        watched_session_path = None
+                        watched_session_iface = None
+
+                await sync_logind_session()
+
                 backoff = 2.0
-                await self._sys_bus.wait_for_disconnect()
+                disconnect_task = asyncio.create_task(self._sys_bus.wait_for_disconnect())
+                try:
+                    while not disconnect_task.done():
+                        done, _ = await asyncio.wait({disconnect_task}, timeout=3.0)
+                        if done:
+                            break
+                        await sync_logind_session()
+                finally:
+                    if not disconnect_task.done():
+                        disconnect_task.cancel()
+                        try:
+                            await disconnect_task
+                        except asyncio.CancelledError:
+                            pass
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

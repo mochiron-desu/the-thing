@@ -616,6 +616,96 @@ class TestRelayAckAndDaemonCommands(unittest.TestCase):
         asyncio.run(run_cmd())
         self.assertIn("deliv-xyz", daemon.relay_client._pending_dismissals)
 
+    def test_antigravity_watcher_phases_and_cross_dir_lookup(self) -> None:
+        import json
+        import os
+        import tempfile
+        from daemon.watchers.antigravity import inspect_antigravity, map_agent_phase
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cli_dir = Path(tmp) / "antigravity-cli"
+            ide_dir = Path(tmp) / "antigravity"
+            (cli_dir / "presence").mkdir(parents=True)
+            conv_id = "conv-test-1234"
+            (cli_dir / "presence" / f"{conv_id}.lock").write_text("")
+            log_dir = ide_dir / "brain" / conv_id / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True)
+            transcript = log_dir / "transcript.jsonl"
+
+            def write_entries(rows: list[dict], age_sec: float = 0.5) -> None:
+                transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+                ts = time.time() - age_sec
+                os.utime(transcript, (ts, ts))
+
+            # 1. USER_INPUT -> thinking
+            write_entries([{"type": "USER_INPUT", "content": "fix bug"}], age_sec=1.0)
+            st = inspect_antigravity([cli_dir, ide_dir])
+            self.assertEqual((st.state, map_agent_phase(st), st.detail), ("working", "thinking", "Thinking..."))
+
+            # 2. Fast read_file followed by GENERIC tool output -> holds 'reading' + filename
+            write_entries(
+                [
+                    {"type": "USER_INPUT", "content": "fix bug"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {"name": "update_focus", "args": {"focus": "Checking room code"}},
+                            {"name": "read_file", "args": {"Path": "/tmp/Room.kt"}},
+                        ],
+                    },
+                    {"type": "GENERIC", "content": "ok"},
+                    {"type": "GENERIC", "content": "file contents"},
+                ],
+                age_sec=1.5,
+            )
+            st = inspect_antigravity([cli_dir, ide_dir])
+            self.assertEqual((st.state, map_agent_phase(st), st.detail), ("working", "reading", "Reading Room.kt"))
+
+            # 3. After tool hold window (>4.5s) while LLM reasons -> transitions to 'thinking' with focus text
+            os.utime(transcript, (time.time() - 7.0, time.time() - 7.0))
+            st = inspect_antigravity([cli_dir, ide_dir])
+            self.assertEqual((st.state, map_agent_phase(st), st.detail), ("working", "thinking", "Checking room code"))
+
+            # 4. edit_file + GENERIC -> 'editing' + filename
+            write_entries(
+                [
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "edit_file", "args": {"Path": "/app/ThingScreen.kt"}}],
+                    },
+                    {"type": "GENERIC", "content": "Applied edit"},
+                ],
+                age_sec=1.0,
+            )
+            st = inspect_antigravity([cli_dir, ide_dir])
+            self.assertEqual((st.state, map_agent_phase(st), st.detail), ("working", "editing", "Editing ThingScreen.kt"))
+
+            # 5. Final PLANNER_RESPONSE without tool_calls -> 'idle'
+            write_entries([{"type": "PLANNER_RESPONSE", "tool_calls": []}], age_sec=0.5)
+            st = inspect_antigravity([cli_dir, ide_dir])
+            self.assertEqual((st.state, map_agent_phase(st)), ("idle", "idle"))
+
+    def test_workstation_lock_overrides_mic_approval_and_notifs(self) -> None:
+        from daemon.watchers.notifications import NotificationEvent
+
+        snap = TelemetrySnapshot(
+            screen_locked=True,
+            mic_active=True,
+            cpu_percent=92.0,
+            ram_percent=85.0,
+        )
+        payload = LayeredStateResolver().build_payload(
+            cfg=ConfigStore(Path("/nonexistent/config.yaml")),
+            agy=AntigravityStatus(state="approval_needed", phase="approval", detail="Pending: run_command"),
+            media=MediaStatus(playing=True, title="Song", artist="Artist"),
+            notif=NotificationEvent(app="Teams", summary="Ping", body="Hi", is_teams=True, timestamp=time.time()),
+            snap=snap,
+            bus=EventBus(),
+        )
+        self.assertEqual(payload["primary_state"], "sleeping")
+        self.assertEqual(payload["layers"]["base"], "sleeping")
+        self.assertTrue(payload["system"]["screen_locked"])
+
     def test_docs_pwa_installability_contract(self) -> None:
         import json
 

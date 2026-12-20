@@ -1702,6 +1702,23 @@ class Room(val w: Int, val h: Int) {
         val phase = env.agentPhase.lowercase()
         if (phase != "idle") {
             drawAgentPhasePane(f, x0, y0 + 3, mw, mh - 4, t, phase)
+            val phaseGlow = when (phase) {
+                "editing", "running" -> c(0xFF22C55E)
+                "waiting" -> c(0xFFF59E0B)
+                else -> c(0xFF38BDF8)
+            }
+            val phaseGlowA = if (phase == "waiting") 0.16f else 0.13f
+            for (y in y0 - 8 until y0 + mh + 10) for (x in x0 - 9 until x0 + mw + 9) {
+                if (x in monX until monX + monW && y in monY until monY + monH) continue
+                if (x in 39..61 && y in 33..49) continue
+                if (x in 77..104 && y in 22..24) continue
+                if (x in 103..104 && y in 25..55) continue
+                val dx = max(0, max(x0 - x, x - (x0 + mw - 1)))
+                val dy = max(0, max(y0 - y, y - (y0 + mh - 1)))
+                val d = sqrt((dx * dx + dy * dy).toFloat())
+                val g = phaseGlowA * max(0f, 1f - d / 9f)
+                if (g > 0.005f) f.add(x, y, phaseGlow, g)
+            }
             return
         }
 

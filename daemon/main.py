@@ -319,6 +319,10 @@ class TheThingDaemon:
             self.hardware.apply_to(self.snap)
             self.audio.apply_to(self.snap)
             self.gnome.apply_to(self.snap)
+            if sys_cfg.get("detect_screen_lock", True):
+                self.snap.screen_locked = bool(self.gnome.screen_locked or self.power.session_locked)
+            else:
+                self.snap.screen_locked = False
             self.dev_hooks.apply_to(self.snap)
 
             agy_cfg = self.cfg.data.get("antigravity", {})

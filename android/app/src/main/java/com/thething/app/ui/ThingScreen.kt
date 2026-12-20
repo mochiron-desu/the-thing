@@ -97,6 +97,9 @@ import com.thething.app.model.ThingState
 import kotlinx.coroutines.delay
 import java.io.File
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Locale
 import com.thething.app.ui.PixelPanel
 import com.thething.app.ui.PixelText
 
@@ -135,20 +138,15 @@ fun ThingScreen(
 
     val isDisconnected = connection != ConnectionStatus.CONNECTED && customization.previewState == null
     val isLedAlert = state.ledBoard.mode == "alert" && customization.previewState == null
-    val isUrgentTrigger = activeState in listOf("on_call", "approval_needed", "water_reminder", "teams_notif") ||
-        state.notification != null ||
-        state.layers.reaction != null ||
-        state.layers.overlay != "none" ||
-        state.recap.active
     val isSleeping = activeState == "sleeping" || state.system.screenLocked || state.layers.base == "sleeping"
-    val hasActiveTrigger = (!isDisconnected && (!isSleeping || isUrgentTrigger || (isLedAlert && !isSleeping))) ||
+    val hasActiveTrigger = (!isDisconnected && !isSleeping) ||
         (isLedAlert && ledAlertOnceWake) ||
         showCustomizer ||
         activeInspector != null ||
         tapWakeActive
     val shouldDimScreen = !hasActiveTrigger
     val dimAlpha by animateFloatAsState(
-        targetValue = if (shouldDimScreen) 0.88f else 0f,
+        targetValue = if (shouldDimScreen) 1.0f else 0f,
         animationSpec = tween(durationMillis = 600),
         label = "sleepDimAlpha",
     )
@@ -165,13 +163,24 @@ fun ThingScreen(
     var debugFrozen by remember { mutableStateOf(false) }
     var debugOverlay by remember { mutableStateOf(false) }
     var debugScreenshot by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
+    val isDebugBuild = remember(context) { context.isDebuggable() }
+    LaunchedEffect(shouldDimScreen) {
+        if (!shouldDimScreen) {
+            minuteOfDay = DebugControls.minuteOfDay ?: room.currentMinuteOfDay()
+        }
+    }
+    LaunchedEffect(shouldDimScreen, isDebugBuild) {
         var refreshClockTicks = 0
         while (true) {
-            delay(250L)
+            if (shouldDimScreen && !isDebugBuild) {
+                delay(60_000L)
+                continue
+            }
+            val pollMs = if (shouldDimScreen) 1_000L else 250L
+            delay(pollMs)
             refreshClockTicks++
             if (DebugControls.minuteOfDay != null) minuteOfDay = DebugControls.minuteOfDay!!
-            else if (refreshClockTicks % 120 == 0) minuteOfDay = room.currentMinuteOfDay()
+            else if (!shouldDimScreen && refreshClockTicks % 120 == 0) minuteOfDay = room.currentMinuteOfDay()
             debugWeather = DebugControls.weather
             debugFrozen = DebugControls.frozen
             debugOverlay = DebugControls.overlay
@@ -269,7 +278,11 @@ fun ThingScreen(
         com.thething.app.model.LedBoardInfo()
     }
 
+    val latestState by rememberUpdatedState(state)
+    val latestCustomization by rememberUpdatedState(customization)
+    val latestConnection by rememberUpdatedState(connection)
     val latestShouldDim by rememberUpdatedState(shouldDimScreen)
+    val latestDimAlpha by rememberUpdatedState(dimAlpha)
     val latestTapWakeActive by rememberUpdatedState(tapWakeActive)
     val latestInspectorOpen by rememberUpdatedState(activeInspector != null)
     val latestMinuteOfDay by rememberUpdatedState(minuteOfDay)
@@ -286,10 +299,15 @@ fun ThingScreen(
         var lastThermalCheckMs = 0L
 
         while (true) {
+            val dimmed = latestShouldDim
+            if (dimmed && latestDimAlpha >= 0.99f && !DebugControls.screenshotRequested) {
+                delay(250L)
+                lastNs = System.nanoTime()
+                continue
+            }
             val nowNs = System.nanoTime()
             val rawDt = (nowNs - lastNs) / 1_000_000_000f
             lastNs = nowNs
-            val dimmed = latestShouldDim
             val dt = if (dimmed) rawDt.coerceIn(0.01f, 0.25f) else rawDt.coerceIn(0.001f, 0.1f)
             if (!debugFrozen) t += rawDt.coerceIn(0.001f, 0.8f)
 
@@ -300,10 +318,13 @@ fun ThingScreen(
             }
 
             val lyr = currentLayers
+            val curState = latestState
+            val curCustom = latestCustomization
+            val curConn = latestConnection
             val curMin = DebugControls.minuteOfDay ?: latestMinuteOfDay
             val curRise = latestSunriseMin
             val curSet = latestSunsetMin
-            val curTheme = room.resolveTheme(customization.roomTheme, curMin, curRise ?: 390, curSet ?: 1095)
+            val curTheme = room.resolveTheme(curCustom.roomTheme, curMin, curRise ?: 390, curSet ?: 1095)
             brain.env.curtainsClosed = currentIsSleeping
             brain.env.connectorAvailable = currentConnector.available
             brain.env.connectorNodes = currentConnector.nodes
@@ -333,12 +354,19 @@ fun ThingScreen(
                 sunsetMin = curSet,
             )
             frameBuf.copyFrom(if (brain.env.lampOn) latestBakedLit else latestBakedNight)
-            brain.env.windSpeedKmh = state.senses.windSpeedKmh ?: state.weather?.windSpeedKmh ?: 0f
-            brain.env.windDirDeg = state.senses.windDirDeg ?: state.weather?.windDirDeg ?: 0
-            brain.env.weatherCode = state.senses.weatherCode ?: state.weather?.weatherCode
-            brain.env.agentPhase = DebugControls.agentPhase ?: state.senses.agentPhase
-            brain.env.sessionMinutes = state.senses.sessionMinutes
-            brain.env.filmGrain = customization.filmGrain
+            brain.env.windSpeedKmh = curState.senses.windSpeedKmh ?: curState.weather?.windSpeedKmh ?: 0f
+            brain.env.windDirDeg = curState.senses.windDirDeg ?: curState.weather?.windDirDeg ?: 0
+            brain.env.weatherCode = curState.senses.weatherCode ?: curState.weather?.weatherCode
+            brain.env.agentPhase = when {
+                DebugControls.agentPhase != null -> DebugControls.agentPhase!!
+                curConn != ConnectionStatus.CONNECTED || curCustom.previewState != null -> "idle"
+                curState.senses.agentPhase != "idle" -> curState.senses.agentPhase
+                curState.antigravity.state == "approval_needed" -> "waiting"
+                curState.antigravity.state == "working" -> "thinking"
+                else -> "idle"
+            }
+            brain.env.sessionMinutes = curState.senses.sessionMinutes
+            brain.env.filmGrain = curCustom.filmGrain
             DebugControls.pendingSpawnActor?.let { actorKind ->
                 room.actors.spawn(actorKind, room.gapX0, room.gapX1)
                 DebugControls.pendingSpawnActor = null
@@ -361,13 +389,13 @@ fun ThingScreen(
         }
     }
 
-    // OLED burn-in pixel shift
-    LaunchedEffect(customization.oledShift) {
-        while (customization.oledShift) {
+    // OLED burn-in pixel shift (active mode; dimmed AOD uses its own 143-step minute drift)
+    LaunchedEffect(customization.oledShift, shouldDimScreen) {
+        while (customization.oledShift && !shouldDimScreen) {
             delay(30_000)
             shiftTick = (shiftTick + 1) % 4
         }
-        shiftTick = 0
+        if (!customization.oledShift) shiftTick = 0
     }
 
     val oledOffset = when (shiftTick) {
@@ -531,14 +559,16 @@ fun ThingScreen(
 
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    val latestState by rememberUpdatedState(state)
-    val latestCustomization by rememberUpdatedState(customization)
     val latestOnSendCommand by rememberUpdatedState(onSendCommand)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(Color.Black),
+    ) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
             .offset { oledOffset },
     ) {
         // Crisp Pixel Buffer Canvas with virtual-coordinate physical prop hotspots
@@ -820,14 +850,19 @@ fun ThingScreen(
                 onDismiss = { activeInspector = null },
             )
         }
+    }
 
-        if (dimAlpha > 0.005f) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = dimAlpha)),
-            )
-        }
+    if (dimAlpha > 0.005f) {
+        OledSleepClockOverlay(
+            dimAlpha = dimAlpha,
+            interceptTouches = shouldDimScreen,
+            state = state,
+            connection = connection,
+            oledShift = customization.oledShift,
+            accentColor = palette.accent,
+            onWakeTap = { tapWakeNonce++ },
+        )
+    }
     }
 
     if (showCustomizer) {
@@ -1143,6 +1178,385 @@ private fun VitalsText(
         overflow = TextOverflow.Ellipsis,
         modifier = modifier.clip(RoundedCornerShape(7.dp)).background(Color(0x990A0D14)).padding(horizontal = 8.dp, vertical = 4.dp),
     )
+}
+
+private fun readPhoneBatterySummary(context: Context): String? {
+    return try {
+        val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return null
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        if (level < 0 || scale <= 0) return null
+        val pct = (level * 100) / scale
+        val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+        "PHN $pct%${if (plugged) "+" else ""}"
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private val EIGHT_BIT_DIGITS: Map<Char, Array<String>> = mapOf(
+    '0' to arrayOf(
+        ".####.",
+        "######",
+        "##..##",
+        "##..##",
+        "##..##",
+        "##..##",
+        "##..##",
+        "######",
+        ".####.",
+    ),
+    '1' to arrayOf(
+        "..##..",
+        ".###..",
+        "..##..",
+        "..##..",
+        "..##..",
+        "..##..",
+        "..##..",
+        "######",
+        "######",
+    ),
+    '2' to arrayOf(
+        ".####.",
+        "######",
+        "##..##",
+        "....##",
+        "..###.",
+        ".###..",
+        "##....",
+        "######",
+        "######",
+    ),
+    '3' to arrayOf(
+        ".####.",
+        "######",
+        "....##",
+        "....##",
+        "..###.",
+        "....##",
+        "....##",
+        "######",
+        ".####.",
+    ),
+    '4' to arrayOf(
+        "##..##",
+        "##..##",
+        "##..##",
+        "##..##",
+        "######",
+        "######",
+        "....##",
+        "....##",
+        "....##",
+    ),
+    '5' to arrayOf(
+        "######",
+        "######",
+        "##....",
+        "#####.",
+        "######",
+        "....##",
+        "....##",
+        "######",
+        "#####.",
+    ),
+    '6' to arrayOf(
+        ".####.",
+        "######",
+        "##....",
+        "#####.",
+        "######",
+        "##..##",
+        "##..##",
+        "######",
+        ".####.",
+    ),
+    '7' to arrayOf(
+        "######",
+        "######",
+        "....##",
+        "...##.",
+        "..##..",
+        "..##..",
+        "..##..",
+        "..##..",
+        "..##..",
+    ),
+    '8' to arrayOf(
+        ".####.",
+        "######",
+        "##..##",
+        "##..##",
+        ".####.",
+        "##..##",
+        "##..##",
+        "######",
+        ".####.",
+    ),
+    '9' to arrayOf(
+        ".####.",
+        "######",
+        "##..##",
+        "##..##",
+        "######",
+        ".#####",
+        "....##",
+        "######",
+        ".####.",
+    ),
+    ':' to arrayOf(
+        "..",
+        "..",
+        "##",
+        "##",
+        "..",
+        "##",
+        "##",
+        "..",
+        "..",
+    ),
+)
+
+private fun sanitizeEightBitText(raw: String): String {
+    val sb = StringBuilder(raw.length)
+    for (ch in raw.uppercase(Locale.ENGLISH)) {
+        when {
+            ch in 'A'..'Z' || ch in '0'..'9' || ch in " !?:.-+%/*<>" -> sb.append(ch)
+            ch == '_' || ch == '|' -> sb.append('-')
+        }
+    }
+    return sb.toString().trim().replace(Regex("\\s+"), " ")
+}
+
+@Composable
+private fun OledSleepClockOverlay(
+    dimAlpha: Float,
+    interceptTouches: Boolean,
+    state: ThingState,
+    connection: ConnectionStatus,
+    oledShift: Boolean,
+    accentColor: Color,
+    onWakeTap: () -> Unit,
+) {
+    val context = LocalContext.current
+    var timeText by remember { mutableStateOf("") }
+    var dateText by remember { mutableStateOf("") }
+    var epochMinute by remember { mutableStateOf(System.currentTimeMillis() / 60_000L) }
+    var phoneBatt by remember { mutableStateOf<String?>(null) }
+
+    // Wake only once per minute boundary while dimmed so CPU/GPU stay idle at 0 FPS
+    LaunchedEffect(interceptTouches) {
+        val dateFmt = SimpleDateFormat("EEE d MMM", Locale.ENGLISH)
+        while (true) {
+            val nowMs = System.currentTimeMillis()
+            val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
+            val debugMin = DebugControls.minuteOfDay
+            val hh = if (debugMin != null) (debugMin / 60) % 24 else cal.get(Calendar.HOUR_OF_DAY)
+            val mm = if (debugMin != null) debugMin % 60 else cal.get(Calendar.MINUTE)
+            timeText = String.format(Locale.US, "%02d:%02d", hh, mm)
+            dateText = dateFmt.format(cal.time).uppercase(Locale.ENGLISH)
+            epochMinute = nowMs / 60_000L
+            phoneBatt = readPhoneBatterySummary(context)
+
+            if (!interceptTouches) break
+            val sleepMs = (60_000L - (nowMs % 60_000L) + 50L).coerceIn(500L, 60_050L)
+            delay(sleepMs)
+        }
+    }
+
+    val contentAlpha = ((dimAlpha - 0.35f) / 0.65f).coerceIn(0f, 1f)
+    val connected = connection == ConnectionStatus.CONNECTED
+
+    val contextLine = remember(dateText, state.weather) {
+        val parts = buildList {
+            if (dateText.isNotEmpty()) add(dateText)
+            state.weather?.let { w ->
+                val temp = w.tempC?.let { "${it}C " } ?: ""
+                val cond = w.condition.uppercase(Locale.ENGLISH)
+                add("$temp$cond".trim())
+            }
+        }
+        sanitizeEightBitText(parts.joinToString(" - "))
+    }
+
+    val essentialsLine = remember(phoneBatt, connected, state.system.batteryPercent, state.system.batteryPlugged, state.hydration) {
+        val parts = buildList {
+            phoneBatt?.let { add(it) }
+            if (connected) {
+                val pcBatt = state.system.batteryPercent
+                if (pcBatt != null) {
+                    add("PC $pcBatt%${if (state.system.batteryPlugged) "+" else ""}")
+                } else {
+                    add("PC LOCKED")
+                }
+                if (state.hydration.enabled && state.hydration.totalToday > 0) {
+                    add("H2O ${state.hydration.completedToday}/${state.hydration.totalToday}")
+                }
+            } else {
+                add("OFFLINE")
+            }
+        }
+        sanitizeEightBitText(parts.joinToString(" - "))
+    }
+
+    val ambientLine = remember(connected, state.media.playing, state.media.artist, state.media.title, state.background.active, state.background.activities) {
+        val raw = when {
+            connected && state.media.playing && !state.media.title.isNullOrBlank() -> {
+                val track = listOfNotNull(state.media.artist, state.media.title).joinToString(" - ")
+                "PLAYING $track".take(30)
+            }
+            connected && state.background.active && state.background.activities.isNotEmpty() -> {
+                "BG ${state.background.activities.first().label}".take(30)
+            }
+            else -> ""
+        }
+        sanitizeEightBitText(raw)
+    }
+
+    val touchModifier = if (interceptTouches) {
+        Modifier.pointerInput(Unit) {
+            detectTapGestures { onWakeTap() }
+        }
+    } else {
+        Modifier
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = dimAlpha))
+            .then(touchModifier),
+    ) {
+        if (contentAlpha > 0.01f && timeText.length == 5) {
+            val subLines = remember(contextLine, essentialsLine, ambientLine) {
+                buildList {
+                    if (contextLine.isNotEmpty()) add(contextLine to true)
+                    if (essentialsLine.isNotEmpty()) add(essentialsLine to false)
+                    if (ambientLine.isNotEmpty()) add(ambientLine to false)
+                }
+            }
+
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                if (w <= 0f || h <= 0f) return@Canvas
+
+                // HH:MM uses 6x9 8-bit digits + 2x9 colon + four 1-cell gaps = exact 30x9 grid
+                val glyphs = timeText.map { EIGHT_BIT_DIGITS[it] ?: EIGHT_BIT_DIGITS['0']!! }
+                val clockCols = glyphs.sumOf { it[0].length } + (glyphs.size - 1) // 30
+                val clockRows = 9
+
+                val maxSubCols = subLines.maxOfOrNull { (txt, _) -> (txt.length * 4 - 1).coerceAtLeast(1) } ?: 20
+                val clockCell = kotlin.math.min(w * 0.88f / clockCols.toFloat(), h * 0.56f / clockRows.toFloat())
+                    .toInt().coerceAtLeast(4).toFloat()
+                val clockBevel = (clockCell * 0.14f).toInt().coerceAtLeast(1).toFloat()
+                val clockDraw = (clockCell - clockBevel).coerceAtLeast(2f)
+
+                val essCell = kotlin.math.min(
+                    w * 0.88f / maxSubCols.toFloat(),
+                    kotlin.math.min(clockCell * 0.25f, h * 0.045f),
+                ).toInt().coerceAtLeast(3).toFloat()
+                val essLineH = essCell * 5f
+                val essGap = (essCell * 2.2f).toInt().coerceAtLeast(6).toFloat()
+                val sectionGap = (clockCell * 0.72f).toInt().coerceAtLeast(14).toFloat()
+
+                val clockW = clockCols * clockCell
+                val clockH = clockRows * clockCell
+                val subTotalH = if (subLines.isEmpty()) 0f else {
+                    sectionGap + subLines.size * essLineH + (subLines.size - 1) * essGap
+                }
+                val totalH = clockH + subTotalH
+
+                // Imperceptible ±2px micro-nudge around exact screen center
+                val jx = if (oledShift) (((epochMinute * 3L) % 5L) - 2L).toInt().toFloat() else 0f
+                val jy = if (oledShift) (((epochMinute * 2L) % 5L) - 2L).toInt().toFloat() else 0f
+
+                val topY = ((h - totalH) / 2f).toInt().toFloat() + jy
+                val clockX0 = ((w - clockW) / 2f).toInt().toFloat() + jx
+                val clockColor = Color(0xFFAAB8CA).copy(alpha = 0.78f * contentAlpha)
+                val accentLineColor = accentColor.copy(alpha = 0.68f * contentAlpha)
+                val mutedLineColor = Color(0xFF7B8CA3).copy(alpha = 0.72f * contentAlpha)
+
+                var minBoundX = clockX0
+                var maxBoundX = clockX0 + clockW
+
+                // 1. Draw centered giant 8-bit HH:MM
+                var cursorCol = 0
+                glyphs.forEach { rows ->
+                    val cols = rows[0].length
+                    for (r in 0 until clockRows) {
+                        val rowStr = rows[r]
+                        for (cIdx in 0 until cols) {
+                            if (rowStr[cIdx] == '#') {
+                                drawRect(
+                                    color = clockColor,
+                                    topLeft = Offset(clockX0 + (cursorCol + cIdx) * clockCell, topY + r * clockCell),
+                                    size = Size(clockDraw, clockDraw),
+                                )
+                            }
+                        }
+                    }
+                    cursorCol += cols + 1
+                }
+
+                // 2. Draw centered 8-bit essentials rows below HH:MM using 3x5 PixelFont
+                var curY = topY + clockH + sectionGap
+                subLines.forEach { (lineText, isAccent) ->
+                    val lineCols = (lineText.length * 4 - 1).coerceAtLeast(1)
+                    val lineW = lineCols * essCell
+                    val lineX0 = ((w - lineW) / 2f).toInt().toFloat() + jx
+                    minBoundX = kotlin.math.min(minBoundX, lineX0)
+                    maxBoundX = kotlin.math.max(maxBoundX, lineX0 + lineW)
+                    val col = if (isAccent) accentLineColor else mutedLineColor
+                    val pixDraw = (essCell - 1f).coerceAtLeast(2f)
+
+                    lineText.forEachIndexed { idx, ch ->
+                        val g = com.thething.app.engine.PixelFont.glyph(ch)
+                        for (r in g.indices) {
+                            for (cIdx in 0 until 3) {
+                                if (g[r].getOrNull(cIdx) == '#') {
+                                    drawRect(
+                                        color = col,
+                                        topLeft = Offset(lineX0 + (idx * 4 + cIdx) * essCell, curY + r * essCell),
+                                        size = Size(pixDraw, pixDraw),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    curY += essLineH + essGap
+                }
+
+                // 3. Sub-pixel CRT/LED dot-matrix OLED protection mask:
+                // Punches pure #000000 2px scanlines & column bars on a 4px grid whose phase rotates across
+                // all 4 quadrants (0..3) every minute -> 0% consecutive-minute OLED pixel overlap & 25% duty cycle
+                // while keeping the giant 8-bit clock visually dead-center!
+                if (oledShift && dimAlpha >= 0.95f) {
+                    val phase = (epochMinute % 4L).toInt()
+                    val maskColOff = if (phase % 2 == 0) 2f else 0f
+                    val maskRowOff = if (phase / 2 == 0) 2f else 0f
+                    val maskLeft = (minBoundX - 4f).coerceAtLeast(0f)
+                    val maskWidth = (maxBoundX - minBoundX + 8f).coerceAtMost(w - maskLeft)
+                    val maskTop = (topY - 4f).coerceAtLeast(0f)
+                    val maskBottom = (topY + totalH + 4f).coerceAtMost(h)
+                    val maskHeight = (maskBottom - maskTop).coerceAtLeast(0f)
+
+                    var my = maskTop + maskRowOff
+                    while (my < maskBottom) {
+                        drawRect(Color.Black, Offset(maskLeft, my), Size(maskWidth, 2f))
+                        my += 4f
+                    }
+                    var mx = maskLeft + maskColOff
+                    val maskRight = maskLeft + maskWidth
+                    while (mx < maskRight) {
+                        drawRect(Color.Black, Offset(mx, maskTop), Size(2f, maskHeight))
+                        mx += 4f
+                    }
+                }
+            }
+        }
+    }
 }
 
 private fun isDeviceThermallyWarm(context: Context): Boolean {

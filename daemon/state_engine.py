@@ -50,7 +50,10 @@ class LayeredStateResolver:
         derived = self.derived_tracker.update(snap, high_cpu_thresh=high_cpu, high_temp_thresh=high_temp)
 
         # 1. Backward-compatible primary_state
-        if snap.mic_active:
+        if snap.screen_locked or snap.system_suspending:
+            primary = "sleeping"
+            mood = "Laptop locked... zzz"
+        elif snap.mic_active:
             primary = "on_call"
             mood = "On a call, keeping quiet"
         elif agy.state == "approval_needed":
@@ -59,9 +62,6 @@ class LayeredStateResolver:
         elif notif is not None:
             primary = "teams_notif"
             mood = f"{notif.app}: {notif.summary}" if notif.summary else f"New {notif.app} ping!"
-        elif snap.screen_locked or snap.system_suspending:
-            primary = "sleeping"
-            mood = "Laptop locked... zzz"
         elif water is not None:
             primary = "water_reminder"
             mood = water.mood_text
