@@ -1,0 +1,11 @@
+# Example secrets structure for Cloudflare Worker (web-trigger-relay).
+# Cloudflare Worker secrets are write-only, so updating PASSCODES_JSON replaces the full map.
+#
+# Update in production:
+#   printf '{"1234":"NAME","5678":"MASTER"}' | npx wrangler secret put PASSCODES_JSON
+#   npx wrangler secret put RELAY_TOKEN
+#
+# Copy to .dev.vars for local `npx wrangler dev` testing (do not commit .dev.vars).
+
+PASSCODES_JSON='{"1234":"ALIAS_ONE","5678":"MASTER"}'
+RELAY_TOKEN="replace-with-64-char-hex-token"
