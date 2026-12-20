@@ -714,6 +714,8 @@ class TestRelayAckAndDaemonCommands(unittest.TestCase):
         manifest = json.loads((docs_dir / "manifest.webmanifest").read_text(encoding="utf-8"))
         sw = (docs_dir / "sw.js").read_text(encoding="utf-8")
 
+        self.assertEqual(manifest["name"], "The Thing")
+        self.assertEqual(manifest["short_name"], "The Thing")
         self.assertEqual(manifest["display"], "standalone")
         self.assertEqual(manifest["start_url"], "./")
         sizes = {icon["sizes"] for icon in manifest["icons"]}
@@ -723,6 +725,8 @@ class TestRelayAckAndDaemonCommands(unittest.TestCase):
             self.assertTrue(icon_path.is_file(), f"Missing icon {icon_path}")
             self.assertTrue(icon_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
+        self.assertIn("<title>The Thing</title>", html)
+        self.assertIn("SESSION_TTL_MS = 30 * 60 * 1000", html)
         self.assertIn('rel="manifest" href="./manifest.webmanifest"', html)
         self.assertIn("worker-src 'self'", html)
         self.assertIn("manifest-src 'self'", html)

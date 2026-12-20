@@ -1,8 +1,8 @@
 {
   "id": "./",
-  "name": "Ping Suraj's Desk",
-  "short_name": "Ping Suraj",
-  "description": "Send an alert to Suraj's desk companion.",
+  "name": "The Thing",
+  "short_name": "The Thing",
+  "description": "Remote desk companion trigger.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
