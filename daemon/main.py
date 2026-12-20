@@ -113,7 +113,7 @@ class TheThingDaemon:
             host=str(wt_cfg.get("host", "127.0.0.1")),
             port=int(wt_cfg.get("port", 27191)),
             allowed_origins=[str(o) for o in wt_cfg.get("allowed_origins", [])],
-            default_ttl_sec=float(wt_cfg.get("default_ttl_sec", 14.0)),
+            default_ttl_sec=float(wt_cfg.get("default_ttl_sec", 0.0)),
             per_ip_limit=int(wt_cfg.get("per_ip_limit", 2)),
             per_ip_window_sec=float(wt_cfg.get("per_ip_window_sec", 30.0)),
             global_cooldown_sec=float(wt_cfg.get("global_cooldown_sec", 6.0)),

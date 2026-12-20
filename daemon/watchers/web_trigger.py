@@ -43,7 +43,7 @@ class WebTriggerServer:
         host: str = "127.0.0.1",
         port: int = 27191,
         allowed_origins: Optional[List[str]] = None,
-        default_ttl_sec: float = 14.0,
+        default_ttl_sec: float = 0.0,
         per_ip_limit: int = 1,
         per_ip_window_sec: float = 60.0,
         global_cooldown_sec: float = 6.0,
@@ -65,7 +65,7 @@ class WebTriggerServer:
         self._last_global_trigger: float = 0.0
         self._seen_deliveries: Deque[str] = deque(maxlen=128)
 
-        self._alert_active_until: float = 0.0
+        self._alert_active_until: Optional[float] = None
         self._alert_text: str = "ALERT!"
         self._alert_id: Optional[str] = None
         self._alert_buzzer: bool = True
@@ -92,7 +92,7 @@ class WebTriggerServer:
                 self.health.record_error(str(exc))
 
     def dismiss_alert(self) -> None:
-        self._alert_active_until = 0.0
+        self._alert_active_until = None
         self._alert_id = None
 
     def trigger_alert(
@@ -104,10 +104,16 @@ class WebTriggerServer:
     ) -> str:
         ts = time.time() if now is None else now
         safe_msg = sanitize_led_message(message, "ALERT!")
-        ttl = max(3.0, min(30.0, float(ttl_sec if ttl_sec is not None else self.default_ttl_sec)))
+        raw_ttl = self.default_ttl_sec if ttl_sec is None else float(ttl_sec)
+        if raw_ttl <= 0.0:
+            self._alert_active_until = None
+            ev_ttl = 6.0
+        else:
+            ttl = max(3.0, min(3600.0, raw_ttl))
+            self._alert_active_until = ts + ttl
+            ev_ttl = min(ttl, 6.0)
         aid = uuid.uuid4().hex[:10]
         self._alert_text = safe_msg
-        self._alert_active_until = ts + ttl
         self._alert_id = aid
         self._alert_buzzer = bool(buzzer)
         self.bus.emit(
@@ -116,7 +122,7 @@ class WebTriggerServer:
                 "web_trigger",
                 {"text": safe_msg, "id": aid},
                 priority=88,
-                ttl_sec=min(ttl, 6.0),
+                ttl_sec=ev_ttl,
             )
         )
         if self.health:
@@ -133,7 +139,7 @@ class WebTriggerServer:
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         ts = time.time() if now is None else now
-        if self._alert_id is not None and ts < self._alert_active_until:
+        if self._alert_id is not None and (self._alert_active_until is None or ts < self._alert_active_until):
             return {
                 "mode": "alert",
                 "text": self._alert_text,
@@ -287,11 +293,13 @@ class WebTriggerServer:
         alias = sanitize_led_message(data.get("alias"), "")[:8]
         if alias:
             msg = f"{alias}: {msg}"[:24]
-        ttl_raw = data.get("ttl_sec", self.default_ttl_sec)
-        try:
-            ttl = max(3.0, min(30.0, float(ttl_raw)))
-        except Exception:
-            ttl = self.default_ttl_sec
+        ttl: Optional[float] = None
+        if "ttl_sec" in data and data.get("ttl_sec") is not None:
+            try:
+                raw_ttl = float(data["ttl_sec"])
+                ttl = 0.0 if raw_ttl <= 0.0 else max(3.0, min(3600.0, raw_ttl))
+            except Exception:
+                ttl = None
 
         self.trigger_alert(message=msg, ttl_sec=ttl, buzzer=(kind == "alert"), now=ts)
         return 200, resp_headers, json.dumps({"ok": True})

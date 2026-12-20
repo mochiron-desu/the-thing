@@ -393,9 +393,18 @@ class TestWebTriggerServer(unittest.TestCase):
         )
         self.assertEqual(st429, 429)
 
+        # Alert persists across time and while screen is locked until explicitly dismissed
+        led_later = srv.led_board_state(TelemetrySnapshot(), AntigravityStatus(), MediaStatus(), now=10_000.0)
+        self.assertEqual(led_later["mode"], "alert")
+        led_locked = srv.led_board_state(
+            TelemetrySnapshot(screen_locked=True), AntigravityStatus(), MediaStatus(), now=10_001.0
+        )
+        self.assertEqual(led_locked["mode"], "alert")
+        self.assertTrue(led_locked["buzzer"])
+
         # Dismiss restores ambient info mode
         srv.dismiss_alert()
-        led_after = srv.led_board_state(TelemetrySnapshot(cpu_percent=42.0), AntigravityStatus(), MediaStatus(), now=102.0)
+        led_after = srv.led_board_state(TelemetrySnapshot(cpu_percent=42.0), AntigravityStatus(), MediaStatus(), now=10_002.0)
         self.assertEqual(led_after["mode"], "info")
         self.assertEqual(led_after["text"], "CPU 42%")
 

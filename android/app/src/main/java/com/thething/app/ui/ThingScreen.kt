@@ -108,6 +108,7 @@ fun ThingScreen(
     var frameTick by remember { mutableIntStateOf(0) }
     var tapWakeNonce by remember { mutableIntStateOf(0) }
     var tapWakeActive by remember { mutableStateOf(false) }
+    var ledAlertOnceWake by remember { mutableStateOf(false) }
 
     if (state.recap.active) {
         cachedRecap = state.recap
@@ -129,10 +130,10 @@ fun ThingScreen(
         state.notification != null ||
         state.layers.reaction != null ||
         state.layers.overlay != "none" ||
-        state.recap.active ||
-        isLedAlert
+        state.recap.active
     val isSleeping = activeState == "sleeping" || state.system.screenLocked || state.layers.base == "sleeping"
-    val hasActiveTrigger = (!isDisconnected && (!isSleeping || isUrgentTrigger)) ||
+    val hasActiveTrigger = (!isDisconnected && (!isSleeping || isUrgentTrigger || (isLedAlert && !isSleeping))) ||
+        (isLedAlert && ledAlertOnceWake) ||
         showCustomizer ||
         activeInspector != null ||
         tapWakeActive
@@ -394,17 +395,41 @@ fun ThingScreen(
         }
     }
 
-    // 8-bit brief buzzer when remote web alert arrives
-    LaunchedEffect(state.ledBoard, connection, customization.soundAlerts) {
+    // Persistent 8-bit buzzer for remote web alert (similar to water reminder):
+    // - Unlocked + connected: repeats every 5s and keeps screen lit until dismissed.
+    // - Locked or disconnected: plays once (if not yet played for this alert), briefly wakes, then dims back.
+    LaunchedEffect(
+        state.ledBoard.mode,
+        state.ledBoard.alertId,
+        state.ledBoard.buzzer,
+        isSleeping,
+        connection,
+        customization.soundAlerts,
+    ) {
         val lb = state.ledBoard
         if (lb.mode != "alert" || lb.alertId.isNullOrEmpty()) {
+            lastLedAlertId = null
+            ledAlertOnceWake = false
             return@LaunchedEffect
         }
-        if (lb.alertId != lastLedAlertId && connection == ConnectionStatus.CONNECTED) {
+        val canRepeat = connection == ConnectionStatus.CONNECTED && !isSleeping
+        if (canRepeat) {
+            ledAlertOnceWake = false
             lastLedAlertId = lb.alertId
+            while (lb.buzzer && customization.soundAlerts) {
+                RetroSfx.playBuzzer()
+                delay(5_000L)
+            }
+        } else if (lb.alertId != lastLedAlertId) {
+            lastLedAlertId = lb.alertId
+            ledAlertOnceWake = true
             if (lb.buzzer && customization.soundAlerts) {
                 RetroSfx.playBuzzer()
             }
+            delay(2_500L)
+            ledAlertOnceWake = false
+        } else {
+            ledAlertOnceWake = false
         }
     }
 

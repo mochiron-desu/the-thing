@@ -427,7 +427,7 @@
               "Content-Type": "application/json",
               "X-Thing-Passcode": passcode
             },
-            body: JSON.stringify({ kind: kind, message: message, ttl_sec: 14 })
+            body: JSON.stringify({ kind: kind, message: message })
           });
 
           if (res.ok) {
