@@ -1,5 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 
+const SESSION_TTL_MS = 30 * 60 * 1000;
+
 function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
@@ -28,10 +30,43 @@ function corsHeaders(origin, env) {
   if (origin && origin === env.ALLOWED_ORIGIN) {
     headers["Access-Control-Allow-Origin"] = origin;
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
-    headers["Access-Control-Allow-Headers"] = "Content-Type, X-Thing-Passcode";
+    headers["Access-Control-Allow-Headers"] = "Content-Type, X-Thing-Passcode, X-Thing-Session";
     headers["Access-Control-Max-Age"] = "86400";
   }
   return headers;
+}
+
+async function sha256Hex(input) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomTokenHex() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function activePasscodeFingerprints(env) {
+  if (!env.PASSCODES_JSON) return {};
+  let map;
+  try {
+    map = JSON.parse(env.PASSCODES_JSON);
+  } catch {
+    return {};
+  }
+  if (!map || typeof map !== "object") return {};
+  const fps = {};
+  for (const [code, alias] of Object.entries(map)) {
+    fps[await sha256Hex(String(code))] = String(alias || "");
+  }
+  return fps;
+}
+
+async function extractSessionHash(request) {
+  const raw = (request.headers.get("X-Thing-Session") || "").trim();
+  if (!/^[0-9a-f]{64}$/.test(raw)) return null;
+  return sha256Hex(raw);
 }
 
 function timingSafeEqualStr(a, b) {
@@ -74,6 +109,7 @@ export default {
       url.pathname === "/health" ||
       url.pathname === "/api/v1/alert" ||
       url.pathname === "/api/v1/verify" ||
+      url.pathname === "/api/v1/logout" ||
       url.pathname === "/api/v1/status";
     const cors = corsHeaders(origin, env);
 
@@ -98,28 +134,65 @@ export default {
     }
 
     if (url.pathname === "/api/v1/verify" && request.method === "POST") {
-      const alias = resolvePasscodeAlias(request.headers.get("X-Thing-Passcode") || "", env);
+      const passcode = request.headers.get("X-Thing-Passcode") || "";
+      const alias = resolvePasscodeAlias(passcode, env);
       if (!alias) {
         return withHeaders(jsonResponse({ error: "invalid_passcode" }, 401), cors);
       }
-      return withHeaders(jsonResponse({ ok: true, alias }, 200), cors);
+      const token = randomTokenHex();
+      const tokenHash = await sha256Hex(token);
+      const passcodeFp = await sha256Hex(passcode);
+      const sessRes = await relay.fetch(
+        new Request("https://relay/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tokenHash, alias, passcodeFp, ttlMs: SESSION_TTL_MS }),
+        })
+      );
+      const sessData = await sessRes.json();
+      return withHeaders(
+        jsonResponse(
+          { ok: true, alias, token, expiresAt: sessData.expiresAt, ttlMs: SESSION_TTL_MS },
+          200
+        ),
+        cors
+      );
+    }
+
+    if (url.pathname === "/api/v1/logout" && request.method === "POST") {
+      const tokenHash = await extractSessionHash(request);
+      if (tokenHash) {
+        await relay.fetch(
+          new Request("https://relay/logout", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tokenHash }),
+          })
+        );
+      }
+      return withHeaders(jsonResponse({ ok: true }, 200), cors);
     }
 
     if (url.pathname === "/api/v1/status" && request.method === "GET") {
-      const alias = resolvePasscodeAlias(request.headers.get("X-Thing-Passcode") || "", env);
-      if (!alias) {
-        return withHeaders(jsonResponse({ error: "invalid_passcode" }, 401), cors);
+      const tokenHash = await extractSessionHash(request);
+      if (!tokenHash) {
+        return withHeaders(jsonResponse({ error: "session_expired" }, 401), cors);
       }
+      const fps = await activePasscodeFingerprints(env);
       const response = await relay.fetch(
-        `https://relay/status?alias=${encodeURIComponent(alias)}`
+        new Request("https://relay/status", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ tokenHash, fps }),
+        })
       );
       return withHeaders(response, cors);
     }
 
     if (url.pathname === "/api/v1/alert" && request.method === "POST") {
-      const alias = resolvePasscodeAlias(request.headers.get("X-Thing-Passcode") || "", env);
-      if (!alias) {
-        return withHeaders(jsonResponse({ error: "invalid_passcode" }, 401), cors);
+      const tokenHash = await extractSessionHash(request);
+      if (!tokenHash) {
+        return withHeaders(jsonResponse({ error: "session_expired" }, 401), cors);
       }
       const contentType = (request.headers.get("Content-Type") || "")
         .split(";")[0]
@@ -146,18 +219,17 @@ export default {
         return withHeaders(jsonResponse({ error: "json_object_required" }, 400), cors);
       }
 
-      payload.alias = alias;
-
       const clientIp = request.headers.get("CF-Connecting-IP");
       if (!clientIp) {
         return withHeaders(jsonResponse({ error: "client_ip_unavailable" }, 503), cors);
       }
 
+      const fps = await activePasscodeFingerprints(env);
       const response = await relay.fetch(
         new Request("https://relay/alert", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ clientIp, payload }),
+          body: JSON.stringify({ clientIp, payload, tokenHash, fps }),
         })
       );
       return withHeaders(response, cors);
@@ -220,6 +292,33 @@ export class AlertRelay extends DurableObject {
         updated_at INTEGER NOT NULL
       )
     `);
+
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        alias TEXT NOT NULL,
+        passcode_fp TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
+  }
+
+  resolveValidSession(tokenHash, fps, now) {
+    this.sql.exec("DELETE FROM sessions WHERE expires_at <= ?", now);
+    if (typeof tokenHash !== "string" || !tokenHash) return null;
+    const row = this.sql
+      .exec(
+        "SELECT alias, passcode_fp, expires_at FROM sessions WHERE token_hash = ?",
+        tokenHash
+      )
+      .toArray()[0];
+    if (!row || Number(row.expires_at) <= now) return null;
+    const liveAlias = fps && typeof fps === "object" ? fps[row.passcode_fp] : null;
+    if (!liveAlias) {
+      this.sql.exec("DELETE FROM sessions WHERE token_hash = ?", tokenHash);
+      return null;
+    }
+    return { alias: liveAlias, expiresAt: Number(row.expires_at) };
   }
 
   async fetch(request) {
@@ -237,8 +336,37 @@ export class AlertRelay extends DurableObject {
       });
     }
 
-    if (url.pathname === "/status" && request.method === "GET") {
-      const alias = url.searchParams.get("alias") || "";
+    if (url.pathname === "/session" && request.method === "POST") {
+      const { tokenHash, alias, passcodeFp, ttlMs } = await request.json();
+      const now = Date.now();
+      const expiresAt = now + (Number(ttlMs) || SESSION_TTL_MS);
+      this.sql.exec("DELETE FROM sessions WHERE expires_at <= ?", now);
+      this.sql.exec(
+        `INSERT INTO sessions (token_hash, alias, passcode_fp, expires_at)
+         VALUES (?, ?, ?, ?)`,
+        tokenHash,
+        alias,
+        passcodeFp,
+        expiresAt
+      );
+      return jsonResponse({ ok: true, expiresAt });
+    }
+
+    if (url.pathname === "/logout" && request.method === "POST") {
+      const { tokenHash } = await request.json();
+      if (typeof tokenHash === "string" && tokenHash) {
+        this.sql.exec("DELETE FROM sessions WHERE token_hash = ?", tokenHash);
+      }
+      return jsonResponse({ ok: true });
+    }
+
+    if (url.pathname === "/status" && request.method === "POST") {
+      const { tokenHash, fps } = await request.json();
+      const sess = this.resolveValidSession(tokenHash, fps, Date.now());
+      if (!sess) {
+        return jsonResponse({ error: "session_expired" }, 401);
+      }
+      const alias = sess.alias;
       const stateRow = this.sql
         .exec("SELECT value, updated_at FROM daemon_state WHERE key = 'status'")
         .toArray()[0];
@@ -258,6 +386,7 @@ export class AlertRelay extends DurableObject {
 
       return jsonResponse({
         ok: true,
+        expiresAt: sess.expiresAt,
         daemonConnected: this.ctx.getWebSockets().length > 0,
         status: stateRow ? stateRow.value : null,
         statusUpdatedAt: stateRow ? Number(stateRow.updated_at) : null,
@@ -273,13 +402,18 @@ export class AlertRelay extends DurableObject {
     }
 
     if (url.pathname === "/alert" && request.method === "POST") {
-      const { clientIp, payload } = await request.json();
+      const { clientIp, payload, tokenHash, fps } = await request.json();
+      const now = Date.now();
+      const sess = this.resolveValidSession(tokenHash, fps, now);
+      if (!sess) {
+        return jsonResponse({ error: "session_expired" }, 401);
+      }
 
       if (typeof clientIp !== "string" || !clientIp || clientIp.length > 64) {
         return jsonResponse({ error: "invalid_client_ip" }, 400);
       }
 
-      const now = Date.now();
+      payload.alias = sess.alias;
 
       this.sql.exec(
         `DELETE FROM alerts

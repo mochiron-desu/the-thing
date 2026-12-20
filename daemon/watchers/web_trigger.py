@@ -250,7 +250,7 @@ class WebTriggerServer:
         if method == "OPTIONS":
             if cors:
                 resp_headers["Access-Control-Allow-Methods"] = "POST, GET, OPTIONS"
-                resp_headers["Access-Control-Allow-Headers"] = "Content-Type, X-Thing-Token, X-Thing-Passcode"
+                resp_headers["Access-Control-Allow-Headers"] = "Content-Type, X-Thing-Token, X-Thing-Passcode, X-Thing-Session"
                 resp_headers["Access-Control-Max-Age"] = "600"
             return 204, resp_headers, ""
 

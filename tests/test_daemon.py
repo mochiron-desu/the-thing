@@ -727,6 +727,9 @@ class TestRelayAckAndDaemonCommands(unittest.TestCase):
 
         self.assertIn("<title>The Thing</title>", html)
         self.assertIn("SESSION_TTL_MS = 30 * 60 * 1000", html)
+        self.assertIn('"X-Thing-Session": sessionToken', html)
+        self.assertIn('localStorage.removeItem(LEGACY_PASS_KEY)', html)
+        self.assertNotIn("localStorage.setItem(PASS_KEY", html)
         self.assertIn('rel="manifest" href="./manifest.webmanifest"', html)
         self.assertIn("worker-src 'self'", html)
         self.assertIn("manifest-src 'self'", html)
@@ -734,6 +737,12 @@ class TestRelayAckAndDaemonCommands(unittest.TestCase):
         self.assertIn("serviceWorker.register", html)
         self.assertNotIn("ttl_sec", html)
         self.assertIn('addEventListener("fetch"', sw)
+
+        worker_js = (docs_dir.parent / "cloudflare-relay" / "src" / "index.js").read_text(encoding="utf-8")
+        self.assertIn("const SESSION_TTL_MS = 30 * 60 * 1000;", worker_js)
+        self.assertIn("CREATE TABLE IF NOT EXISTS sessions", worker_js)
+        self.assertIn('url.pathname === "/api/v1/logout"', worker_js)
+        self.assertIn("X-Thing-Session", worker_js)
 
 
 if __name__ == "__main__":

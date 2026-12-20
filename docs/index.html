@@ -374,13 +374,16 @@
   <script>
     (function () {
       const STORAGE_KEY = "the_thing_alert_api";
-      const PASS_KEY = "the_thing_passcode";
+      const LEGACY_PASS_KEY = "the_thing_passcode";
+      const SESSION_KEY = "the_thing_session";
       const ALIAS_KEY = "the_thing_alias";
       const EXPIRES_KEY = "the_thing_session_expires_at";
       const SESSION_TTL_MS = 30 * 60 * 1000;
       const COOLDOWN_KEY = "the_thing_cooldown_until";
       const INSTALLED_KEY = "the_thing_pwa_installed";
       const INSTALL_DISMISSED_KEY = "the_thing_install_dismissed";
+
+      localStorage.removeItem(LEGACY_PASS_KEY);
 
       const params = new URLSearchParams(window.location.search);
       const paramApi = params.get("api");
@@ -413,7 +416,7 @@
       const installBtn = document.getElementById("installBtn");
       const installDismiss = document.getElementById("installDismiss");
 
-      let passcode = localStorage.getItem(PASS_KEY) || "";
+      let sessionToken = localStorage.getItem(SESSION_KEY) || "";
       let alias = localStorage.getItem(ALIAS_KEY) || "";
       let sessionExpiresAt = Number(localStorage.getItem(EXPIRES_KEY) || "0");
       let sessionTimer = null;
@@ -430,7 +433,7 @@
 
       function armSessionTimer() {
         clearSessionTimer();
-        if (!passcode) return false;
+        if (!sessionToken) return false;
         const remMs = sessionExpiresAt - Date.now();
         if (!sessionExpiresAt || remMs <= 0) {
           lockOut("Session expired. Please enter passcode again.");
@@ -459,13 +462,13 @@
       }
 
       async function fetchStatus() {
-        if (!passcode || document.hidden || !armSessionTimer()) return;
+        if (!sessionToken || document.hidden || !armSessionTimer()) return;
         try {
           const res = await fetch(apiBase + "/api/v1/status", {
             method: "GET",
             mode: "cors",
             cache: "no-store",
-            headers: { "X-Thing-Passcode": passcode }
+            headers: { "X-Thing-Session": sessionToken }
           });
           if (res.status === 401) {
             lockOut("Session expired. Please enter passcode again.");
@@ -545,12 +548,14 @@
       }
 
       function lockOut(msg) {
+        const tokenToRevoke = sessionToken;
         clearSessionTimer();
         stopStatusPolling();
-        passcode = "";
+        sessionToken = "";
         alias = "";
         sessionExpiresAt = 0;
-        localStorage.removeItem(PASS_KEY);
+        localStorage.removeItem(LEGACY_PASS_KEY);
+        localStorage.removeItem(SESSION_KEY);
         localStorage.removeItem(ALIAS_KEY);
         localStorage.removeItem(EXPIRES_KEY);
         passInput.value = "";
@@ -561,6 +566,13 @@
         controlView.classList.add("hidden");
         authGate.classList.remove("hidden");
         if (msg) setFeedback(msg, "err");
+        if (tokenToRevoke) {
+          fetch(apiBase + "/api/v1/logout", {
+            method: "POST",
+            mode: "cors",
+            headers: { "X-Thing-Session": tokenToRevoke }
+          }).catch(function () {});
+        }
       }
 
       function setButtonsDisabled(disabled) {
@@ -632,9 +644,14 @@
           });
           if (res.ok) {
             const data = await res.json();
-            passcode = candidate;
-            sessionExpiresAt = Date.now() + SESSION_TTL_MS;
-            localStorage.setItem(PASS_KEY, passcode);
+            if (!data || !data.token) {
+              setFeedback("Server upgrade pending. Try again shortly.", "err");
+              return;
+            }
+            passInput.value = "";
+            sessionToken = String(data.token);
+            sessionExpiresAt = Date.now() + (Number(data.ttlMs) || SESSION_TTL_MS);
+            localStorage.setItem(SESSION_KEY, sessionToken);
             localStorage.setItem(ALIAS_KEY, data.alias || "Guest");
             localStorage.setItem(EXPIRES_KEY, String(sessionExpiresAt));
             setFeedback("", "");
@@ -667,7 +684,7 @@
             mode: "cors",
             headers: {
               "Content-Type": "application/json",
-              "X-Thing-Passcode": passcode
+              "X-Thing-Session": sessionToken
             },
             body: JSON.stringify({ kind: kind, message: message })
           });
@@ -715,16 +732,16 @@
       });
 
       document.addEventListener("visibilitychange", function () {
-        if (!document.hidden && passcode && armSessionTimer()) fetchStatus();
+        if (!document.hidden && sessionToken && armSessionTimer()) fetchStatus();
       });
       window.addEventListener("focus", function () {
-        if (passcode) armSessionTimer();
+        if (sessionToken) armSessionTimer();
       });
       window.addEventListener("pageshow", function () {
-        if (passcode) armSessionTimer();
+        if (sessionToken) armSessionTimer();
       });
 
-      if (passcode && alias) {
+      if (sessionToken && alias) {
         showUnlocked(alias);
       }
       if (cooldownUntil > Date.now()) {
