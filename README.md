@@ -101,8 +101,10 @@ Primary states resolve in strict priority order:
   - **Split AC Unit (`x = 98..125, y = 3..10`)**: Blinking green power LED and periodic dithered cool-air mist bursts every 9 seconds when the room is lit.
   - **Sunburst Acoustic Guitar (`x = 26..39`)**: Wall-mounted on the left with tuning pegs, frets, soundhole rosette, and hanging strap.
   - **Wall Mandala (`cx = 124, cy = 30`) & Floating Shelf (`x = 112..128`)**: Geometric wall mandala above a shelf holding a potted sunflower, red figurine, and mini picture frame.
+  - **Living Room Art Foundation:** named material ramps (52 base colors), desaturated navy curtains, four polaroids, fluorescent wall tube, pegboard tools, under-desk PC/router/UPS/bin/plushie, and a stepped floor rug. A warm sunlight parallelogram fades in from 09:30, stays anchored to the curtain gap (`[gapX0, gapX1]`) with opaque curtains, sweeps leftward across the tiled floor from 10:00 to 14:00, and fades out over the final 20 minutes by 14:00 (dimmed by cloudy/foggy weather and blocked by rain, storm, or snow).
+  - **Pixel HUD:** state pill, media controls, dismiss chip, debug text, and alert edge glow use snapped bitmap glyphs or dithered pixel bands. Touch controls remain at least 48 dp.
   - **Ergonomic Mesh Chair (`x = 122..137`) & Purple Beanbag (`x = 158..178`)**: Used for calls, chai breaks, and sleeping.
-- **Balcony Window & Live Sky (`x = 182..196`)**:
+- **Balcony Window & Live Sky (`x = 178..200`)**:
   - Framed by pleated navy curtains with rod rings and warm twinkling fairy string lights.
   - Sky gradient adapts to `dawn`, `day`, `sunset`, `night`, or `cyber` themes with distant city building silhouettes and lit night windows.
   - Live Open-Meteo weather renders twinkling stars + occasional **shooting stars** (`clear` night), drifting clouds (`cloudy`), falling rain streaks (`rain`), or drifting snowflakes (`snow`), plus swaying balcony plant leaves.
@@ -258,7 +260,7 @@ Tap the top-right gear icon on the phone to open `CustomizerSheet` (renders as a
 - **`filesystem.py`**: Watches `~/Downloads` (excluding noisy build/cache dirs) to track in-progress partial downloads and emit `fs.download_complete`, `fs.new_music`, `fs.new_image`, and `fs.file_created`.
 - **`connector.py`**: Polls local `telegram-antigravity-connector` `/api/peer/nodes` for Tailscale/LAN peer mesh health.
 - **`hydration.py`**: Manages daily scheduled water breaks with lock/call hold and auto-TTL expiry.
-- **`weather.py`**: 30-minute cached `ipwho.is` + `open-meteo.com` weather condition and temperature lookup.
+- **`weather.py`**: 30-minute cached `ipwho.is` + `open-meteo.com` condition, temperature, sunrise/sunset, wind speed/direction, and WMO weather code lookup. New weather values are additive and nullable in schema 2.0.
 
 ---
 
@@ -290,6 +292,15 @@ Supported client-to-daemon JSON commands:
 ## 15. Configuration Reference (`config.yaml`)
 
 `config.yaml` in the repo root is hot-reloaded automatically on save:
+
+```yaml
+life:
+  enabled: true
+  session_idle_reset_min: 2.0
+  activity_days: 35
+```
+
+`life.enabled` is reserved for the Android Living Room behavior director (P3). P0 establishes deterministic Android scene primitives and fixes the LED marquee state priority and sleeping moonlight pass. During sleep, the room uses its night palette and the wall marquee shows dim `ZZZ`; urgent states take precedence over ambient ticker text. No daemon payload or schema change is required for these P0 fixes.
 
 ```yaml
 server:

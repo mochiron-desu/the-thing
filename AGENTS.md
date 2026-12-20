@@ -14,7 +14,9 @@
    - Connects outbound over WSS to the Cloudflare relay (`daemon/watchers/relay_client.py`), reading `RELAY_URL` and `RELAY_TOKEN` from `~/.config/the-thing/relay.env` (or environment variables).
 2. **Android Companion App (`android/`)**
    - Kotlin + Jetpack Compose app (`com.thething.app`, entry `MainActivity.kt`, main UI `ThingScreen.kt`).
-   - Renders a `216x100` pixel room and character via `PixelBuffer` / `Room` / `SceneBrain`, plays 8-bit sounds via `RetroSfx.kt`, and connects to the daemon WebSocket over ADB reverse (`ThingSocketClient.kt`).
+   - Renders a `216x100` pixel room and character via `PixelBuffer` / `Room` / `SceneBrain`, with deterministic `WorldClock` / seeded `Rng` primitives and a headless `Room.render(...)` entry point for simulation tests.
+   - Room daylight includes a warm ray-cast floor patch that fades in from 09:30, stays anchored to the curtain gap (`[gapX0, gapX1]`) with opaque curtains, sweeps leftward across the tiled floor from 10:00 to 14:00, and fades out over the final 20 minutes by 14:00; cloudy/foggy weather reduces it and rain/storm/snow blocks it.
+   - Plays 8-bit sounds via `RetroSfx.kt`, connects to the daemon WebSocket over ADB reverse (`ThingSocketClient.kt`), and has a debug-only broadcast receiver (`ui/DebugReceiver.kt`) for time, weather, freeze, overlay, and screenshot controls.
    - Interactive props: `MESH_MONITOR`, `LAPTOP`, `NOTIFICATIONS`, `HYDRATION`, `LED_BOARD` (tapping `LED_BOARD` during an alert sends `{"cmd":"dismiss_led_alert"}`), `GUITAR`, `CHAI`.
 3. **Cloudflare Worker Relay (`cloudflare-relay/`)**
    - Worker name: `web-trigger-relay` (`https://web-trigger-relay.the-thing-site.workers.dev`).
@@ -41,6 +43,10 @@ daemon/
     hydration.py                    # Scheduled water reminders
     gnome.py, antigravity.py, ...   # Telemetry & event watchers
 android/                            # Gradle + Kotlin Compose Android project
+  app/src/main/java/com/thething/app/engine/WorldClock.kt # Injectable clock and deterministic RNG
+  app/src/main/java/com/thething/app/engine/RoomPalette.kt # Named material ramps and hue-shifted shade helper
+  app/src/main/java/com/thething/app/engine/PixelFont.kt   # Shared 3x5 marquee/HUD bitmap glyphs
+  app/src/main/java/com/thething/app/ui/PixelHud.kt        # Pixel-snapped Compose panels and text
 cloudflare-relay/
   wrangler.jsonc                    # Worker + Durable Object config
   src/index.js                      # Worker fetch handler + AlertRelay DO
@@ -135,3 +141,19 @@ curl -s -w "\nHTTP %{http_code}\n" -X POST \
 - `{"cmd": "simulate", "state": "water_reminder", "ttl_sec": 6.0}` (pass `null` to clear)
 - `{"cmd": "simulate_event", "event": "build.succeeded"}`
 - `{"cmd": "diagnostics"}`
+
+## Android Debug Renderer Controls (debug build only)
+
+Always pass `-n com.thething.app/.ui.DebugReceiver` (Android 8+ drops implicit broadcasts to manifest receivers):
+
+```bash
+adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd set_time --es time 12:00
+adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd set_weather --es weather clear
+adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd overlay --ez enabled true
+adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd freeze --ez enabled true
+adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd screenshot
+adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd clear_time
+adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd clear_weather
+```
+
+The renderer writes `the-thing-debug.png` into app-private files when a screenshot is requested. `clear_time` and `clear_weather` return to live inputs. These commands do not change the daemon WebSocket schema.
