@@ -47,13 +47,7 @@ function timingSafeEqualStr(a, b) {
 }
 
 function resolvePasscodeAlias(passcode, env) {
-  if (typeof passcode !== "string" || !passcode) {
-    return null;
-  }
-  if (timingSafeEqualStr(passcode, "6942")) {
-    return "MASTER";
-  }
-  if (!env.PASSCODES_JSON) {
+  if (typeof passcode !== "string" || !passcode || !env.PASSCODES_JSON) {
     return null;
   }
   let map;
