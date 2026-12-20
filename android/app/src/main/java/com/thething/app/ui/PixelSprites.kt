@@ -1,6 +1,8 @@
 package com.thething.app.ui
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import com.thething.app.engine.RoomPalette
 
 data class CharacterPalette(
     val id: String,
@@ -15,58 +17,62 @@ data class CharacterPalette(
 )
 
 object PixelPalettes {
+    private fun character(
+        id: String,
+        label: String,
+        body: Color,
+        eye: Color,
+        blush: Color,
+        accent: Color,
+    ) = CharacterPalette(
+        id = id,
+        label = label,
+        body = body,
+        shade = Color(RoomPalette.shade(body.toArgb(), -1)),
+        highlight = Color(RoomPalette.shade(body.toArgb(), 1)),
+        outline = Color(RoomPalette.shade(body.toArgb(), -3)),
+        eye = eye,
+        blush = blush,
+        accent = accent,
+    )
+
     val all = listOf(
-        CharacterPalette(
+        character(
             id = "cyber_mint",
             label = "Cyber Mint",
             body = Color(0xFF4BE8B0),
-            shade = Color(0xFF229472),
-            highlight = Color(0xFFA6FFE0),
-            outline = Color(0xFF0C221E),
             eye = Color(0xFF0A1418),
             blush = Color(0xFFFF7AA2),
             accent = Color(0xFF38BDF8),
         ),
-        CharacterPalette(
+        character(
             id = "mochi_cream",
             label = "Mochi Cream",
             body = Color(0xFFFFF3E0),
-            shade = Color(0xFFD8B899),
-            highlight = Color(0xFFFFFFFF),
-            outline = Color(0xFF3A221D),
             eye = Color(0xFF1E1410),
             blush = Color(0xFFFF8A80),
             accent = Color(0xFFFFAB40),
         ),
-        CharacterPalette(
+        character(
             id = "retro_amber",
             label = "Retro Amber",
             body = Color(0xFFFFB74D),
-            shade = Color(0xFFD36B15),
-            highlight = Color(0xFFFFE082),
-            outline = Color(0xFF2A1506),
             eye = Color(0xFF1A0F05),
             blush = Color(0xFFFF5252),
             accent = Color(0xFF80CBC4),
         ),
-        CharacterPalette(
+        character(
             id = "lavender",
             label = "Lavender Ghost",
             body = Color(0xFFC5A3FF),
-            shade = Color(0xFF7D52C7),
-            highlight = Color(0xFFE9DBFF),
-            outline = Color(0xFF1B0F2E),
             eye = Color(0xFF130B24),
             blush = Color(0xFFFF80AB),
             accent = Color(0xFF64FFDA),
         ),
-        CharacterPalette(
+        character(
             id = "midnight",
             label = "Midnight Cat",
             body = Color(0xFF4A5568),
-            shade = Color(0xFF283142),
-            highlight = Color(0xFF718096),
-            outline = Color(0xFF080B12),
             eye = Color(0xFFF6E05E),
             blush = Color(0xFFF687B3),
             accent = Color(0xFF63B3ED),

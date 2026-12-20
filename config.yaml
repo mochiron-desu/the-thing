@@ -14,6 +14,12 @@ character:
   palette: "cyber_mint"   # cyber_mint | mochi_cream | retro_amber | lavender | midnight
   accessory: "none"       # none | beanie | glasses | sprout | crown
 
+# Living-room behavior is currently an Android-side feature flag reserved for P3.
+life:
+  enabled: true
+  session_idle_reset_min: 2.0
+  activity_days: 35
+
 antigravity:
   enabled: true
   watch_dirs:

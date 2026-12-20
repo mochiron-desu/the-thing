@@ -178,6 +178,9 @@ data class WeatherInfo(
     @SerialName("is_day") val isDay: Boolean = false,
     @SerialName("sunrise_min") val sunriseMin: Int? = null,
     @SerialName("sunset_min") val sunsetMin: Int? = null,
+    @SerialName("wind_speed_kmh") val windSpeedKmh: Float? = null,
+    @SerialName("wind_dir_deg") val windDirDeg: Int? = null,
+    @SerialName("weather_code") val weatherCode: Int? = null,
 )
 
 @Serializable

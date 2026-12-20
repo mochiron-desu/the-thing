@@ -16,6 +16,9 @@ class WeatherStatus:
     is_day: bool = False
     sunrise_min: Optional[int] = None
     sunset_min: Optional[int] = None
+    wind_speed_kmh: Optional[float] = None
+    wind_dir_deg: Optional[int] = None
+    weather_code: Optional[int] = None
 
 
 def _parse_iso_hhmm_min(raw: object) -> Optional[int]:
@@ -69,7 +72,7 @@ def _fetch_sync() -> Optional[WeatherStatus]:
         url = (
             f"https://api.open-meteo.com/v1/forecast"
             f"?latitude={lat}&longitude={lon}"
-            f"&current=temperature_2m,weather_code,is_day"
+            f"&current=temperature_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m"
             f"&daily=sunrise,sunset&timezone=auto&forecast_days=1"
         )
         req_wx = urllib.request.Request(url, headers={"User-Agent": "the-thing/1.0"})
@@ -93,6 +96,9 @@ def _fetch_sync() -> Optional[WeatherStatus]:
             is_day=is_day,
             sunrise_min=sunrise_min,
             sunset_min=sunset_min,
+            wind_speed_kmh=(float(cur["wind_speed_10m"]) if cur.get("wind_speed_10m") is not None else None),
+            wind_dir_deg=(int(cur["wind_direction_10m"]) % 360 if cur.get("wind_direction_10m") is not None else None),
+            weather_code=code,
         )
     except Exception:
         return None

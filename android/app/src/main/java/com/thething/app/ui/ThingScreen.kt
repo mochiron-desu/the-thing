@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.graphics.Bitmap.CompressFormat
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
@@ -31,6 +32,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -75,6 +78,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -90,6 +95,10 @@ import com.thething.app.model.RecapInfo
 import com.thething.app.model.ThingCustomization
 import com.thething.app.model.ThingState
 import kotlinx.coroutines.delay
+import java.io.File
+import java.io.FileOutputStream
+import com.thething.app.ui.PixelPanel
+import com.thething.app.ui.PixelText
 
 @Composable
 fun ThingScreen(
@@ -152,16 +161,27 @@ fun ThingScreen(
     val room = remember { Room(216, 100) }
     val brain = remember { SceneBrain(room) }
     var minuteOfDay by remember { mutableIntStateOf(room.currentMinuteOfDay()) }
+    var debugWeather by remember { mutableStateOf<String?>(null) }
+    var debugFrozen by remember { mutableStateOf(false) }
+    var debugOverlay by remember { mutableStateOf(false) }
+    var debugScreenshot by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
+        var refreshClockTicks = 0
         while (true) {
-            delay(30_000L)
-            minuteOfDay = room.currentMinuteOfDay()
+            delay(250L)
+            refreshClockTicks++
+            if (DebugControls.minuteOfDay != null) minuteOfDay = DebugControls.minuteOfDay!!
+            else if (refreshClockTicks % 120 == 0) minuteOfDay = room.currentMinuteOfDay()
+            debugWeather = DebugControls.weather
+            debugFrozen = DebugControls.frozen
+            debugOverlay = DebugControls.overlay
+            debugScreenshot = DebugControls.screenshotRequested
         }
     }
     val bakeTimeBucket = minuteOfDay / 5
     val currentSunriseMin = state.weather?.sunriseMin
     val currentSunsetMin = state.weather?.sunsetMin
-    val resolvedTheme = room.resolveTheme(
+    val resolvedTheme = if (activeState == "sleeping") "night" else room.resolveTheme(
         customization.roomTheme,
         minuteOfDay,
         currentSunriseMin ?: 390,
@@ -169,7 +189,7 @@ fun ThingScreen(
     )
 
     var currentWeatherCond by remember { mutableStateOf(state.weather?.condition ?: "clear") }
-    currentWeatherCond = state.weather?.condition ?: "clear"
+    currentWeatherCond = debugWeather ?: state.weather?.condition ?: "clear"
 
     val bakedLit = remember(resolvedTheme, bakeTimeBucket, currentWeatherCond, currentSunriseMin, currentSunsetMin) {
         room.bake(
@@ -193,6 +213,13 @@ fun ThingScreen(
     }
     val frameBuf = remember { PixelBuffer(room.w, room.h) }
     val bitmap = remember { Bitmap.createBitmap(room.w, room.h, Bitmap.Config.ARGB_8888) }
+    LaunchedEffect(debugScreenshot) {
+        if (debugScreenshot && context.isDebuggable()) {
+            val file = File(context.filesDir, "the-thing-debug.png")
+            FileOutputStream(file).use { bitmap.compress(CompressFormat.PNG, 100, it) }
+            DebugControls.screenshotRequested = false
+        }
+    }
 
     // Keep env palette synced
     brain.env.accent = palette.accent.toArgb()
@@ -242,6 +269,8 @@ fun ThingScreen(
     val latestInspectorOpen by rememberUpdatedState(activeInspector != null)
     val latestMinuteOfDay by rememberUpdatedState(minuteOfDay)
     val latestSunriseMin by rememberUpdatedState(currentSunriseMin)
+    val latestBakedLit by rememberUpdatedState(bakedLit)
+    val latestBakedNight by rememberUpdatedState(bakedNight)
     val latestSunsetMin by rememberUpdatedState(currentSunsetMin)
 
     // Adaptive pixel engine loop: 30 FPS active, ~12.5 FPS thermally throttled, ~1.5 FPS dimmed
@@ -257,7 +286,7 @@ fun ThingScreen(
             lastNs = nowNs
             val dimmed = latestShouldDim
             val dt = if (dimmed) rawDt.coerceIn(0.01f, 0.25f) else rawDt.coerceIn(0.001f, 0.1f)
-            t += rawDt.coerceIn(0.001f, 0.8f)
+            if (!debugFrozen) t += rawDt.coerceIn(0.001f, 0.8f)
 
             val nowMs = nowNs / 1_000_000L
             if (!dimmed && nowMs - lastThermalCheckMs >= 5_000L) {
@@ -266,21 +295,23 @@ fun ThingScreen(
             }
 
             val lyr = currentLayers
-            val curMin = latestMinuteOfDay
+            val curMin = DebugControls.minuteOfDay ?: latestMinuteOfDay
             val curRise = latestSunriseMin
             val curSet = latestSunsetMin
-            val curTheme = room.resolveTheme(customization.roomTheme, curMin, curRise ?: 390, curSet ?: 1095)
+            val curTheme = if (currentActiveState == "sleeping") "night" else
+                room.resolveTheme(customization.roomTheme, curMin, curRise ?: 390, curSet ?: 1095)
             brain.env.connectorAvailable = currentConnector.available
             brain.env.connectorNodes = currentConnector.nodes
             brain.env.ledMode = currentLedBoard.mode
             brain.env.ledText = currentLedBoard.text
-            brain.update(
+            val curWeather = debugWeather ?: currentWeatherCond
+            if (!debugFrozen) brain.update(
                 dt = dt,
                 t = t,
                 activeState = currentActiveState,
                 isMediaPlaying = currentMediaPlaying || lyr.accessoryOverride == "headphones",
                 hasNotification = currentHasNotif,
-                weatherCondition = currentWeatherCond,
+                weatherCondition = curWeather,
                 codeSpeed = lyr.objects.codeSpeed,
                 deskClutter = lyr.objects.deskClutter,
                 chargingLed = lyr.objects.chargingLed,
@@ -296,7 +327,9 @@ fun ThingScreen(
                 sunriseMin = curRise,
                 sunsetMin = curSet,
             )
-            frameBuf.copyFrom(if (brain.env.lampOn) bakedLit else bakedNight)
+            frameBuf.copyFrom(if (brain.env.lampOn) latestBakedLit else latestBakedNight)
+            brain.env.windSpeedKmh = state.weather?.windSpeedKmh ?: 0f
+            brain.env.windDirDeg = state.weather?.windDirDeg ?: 0
             room.drawDynamic(frameBuf, t, brain.env, curTheme, curMin, curRise, curSet)
             drawCharacter(frameBuf, brain.rig, currentPalette, currentAccessory, t)
             room.drawCarry(frameBuf, brain.rig, brain.env)
@@ -575,6 +608,16 @@ fun ThingScreen(
             )
         }
 
+        if (context.isDebuggable() && debugOverlay) {
+            Text(
+                text = "DEBUG  time=${DebugControls.minuteOfDay ?: minuteOfDay}  weather=${DebugControls.weather ?: currentWeatherCond}  frozen=${DebugControls.frozen}",
+                color = Color(0xFFFFD166),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                modifier = Modifier.align(Alignment.BottomStart).padding(8.dp),
+            )
+        }
+
         // Compact HUD Overlay
         Box(
             modifier = Modifier
@@ -627,16 +670,11 @@ fun ThingScreen(
                 }
             }
 
-            IconButton(
-                onClick = { showCustomizer = true },
-                modifier = Modifier.align(Alignment.TopEnd),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Settings,
-                    contentDescription = "Customize",
-                    tint = Color(0xFFCBD5E1),
-                )
-            }
+            Box(
+                modifier = Modifier.align(Alignment.TopEnd).size(48.dp).clickable { showCustomizer = true }
+                    .semantics { contentDescription = "Customize" },
+                contentAlignment = Alignment.Center,
+            ) { PixelGear(Color(0xFFCBD5E1)) }
 
             if (!isLandscape) {
                 val canDismissPortrait = customization.previewState == null &&
@@ -780,6 +818,7 @@ fun ThingScreen(
             onUpdate = onUpdateCustomization,
             onDismiss = { showCustomizer = false },
         )
+
     }
 }
 
@@ -800,28 +839,25 @@ private fun StatusPill(
         else -> Color(0xFF22C55E)
     }
 
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(pillBg)
-            .border(1.dp, pillBorder, RoundedCornerShape(20.dp))
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+    PixelPanel(
+        modifier = modifier.height(26.dp),
+        fill = pillBg,
+        edge = pillBorder,
     ) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(dotColor),
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(
-            text = activeState.replace('_', ' ').uppercase(),
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 11.sp,
-            color = badgeColor,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+        ) {
+            Box(Modifier.size(5.dp).background(dotColor))
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = activeState.replace('_', ' ').uppercase(),
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+                color = badgeColor,
+            )
+        }
     }
 }
 
@@ -834,13 +870,9 @@ private fun SpeechBubble(
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xEB151B28))
-            .border(1.dp, borderColor.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+    PixelPanel(
+        modifier = modifier.then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        fill = Color(0xFF151B28), edge = borderColor.copy(alpha = 0.65f),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -848,20 +880,17 @@ private fun SpeechBubble(
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 color = Color(0xFFF1F5F9),
-                textAlign = TextAlign.Start,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
+                modifier = Modifier.weight(1f, fill = false).padding(horizontal = 9.dp, vertical = 7.dp),
             )
             if (showDismiss) {
                 Spacer(Modifier.width(8.dp))
                 Icon(
                     imageVector = Icons.Default.Close,
                     contentDescription = "Dismiss",
-                    tint = Color(0xFF94A3B8),
-                    modifier = Modifier
-                        .size(16.dp)
-                        .clickable { onDismiss() },
+                    tint = Color(0xFFCBD5E1),
+                    modifier = Modifier.size(18.dp).clickable { onDismiss() }.padding(end = 7.dp),
                 )
             }
         }
@@ -875,30 +904,23 @@ private fun MediaBar(
     onSendCommand: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xD9111622))
-            .border(1.dp, Color(0xFF232C3F), RoundedCornerShape(14.dp))
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+    PixelPanel(modifier = modifier.height(48.dp), fill = Color(0xFF111622), edge = Color(0xFF344158), visualHeight = 29.dp) {
+      Row(
+        modifier = Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
+      ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f),
         ) {
-            Icon(
-                imageVector = Icons.Default.MusicNote,
-                contentDescription = null,
-                tint = accentColor,
-                modifier = Modifier.size(15.dp),
-            )
+            Icon(Icons.Default.MusicNote, contentDescription = null, tint = accentColor, modifier = Modifier.size(15.dp))
             Spacer(Modifier.width(6.dp))
-            Text(
-                text = listOfNotNull(state.media.artist, state.media.title)
+            val label = listOfNotNull(state.media.artist, state.media.title)
                     .joinToString(" - ")
-                    .ifEmpty { "Media Player" },
+                    .ifEmpty { "Media Player" }
+            Text(
+                text = label,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp,
                 color = Color(0xFFE2E8F0),
@@ -909,28 +931,29 @@ private fun MediaBar(
         Row {
             IconButton(
                 onClick = { onSendCommand("""{"cmd":"media","action":"previous"}""") },
-                modifier = Modifier.size(28.dp),
+                modifier = Modifier.size(48.dp),
             ) {
-                Icon(Icons.Default.SkipPrevious, null, tint = Color(0xFFCBD5E1), modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.SkipPrevious, contentDescription = "Previous", tint = Color(0xFFCBD5E1), modifier = Modifier.size(16.dp))
             }
             IconButton(
                 onClick = { onSendCommand("""{"cmd":"media","action":"play_pause"}""") },
-                modifier = Modifier.size(28.dp),
+                modifier = Modifier.size(48.dp),
             ) {
                 Icon(
                     if (state.media.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                    null,
+                    contentDescription = "Play or pause",
                     tint = accentColor,
                     modifier = Modifier.size(16.dp),
                 )
             }
             IconButton(
                 onClick = { onSendCommand("""{"cmd":"media","action":"next"}""") },
-                modifier = Modifier.size(28.dp),
+                modifier = Modifier.size(48.dp),
             ) {
-                Icon(Icons.Default.SkipNext, null, tint = Color(0xFFCBD5E1), modifier = Modifier.size(16.dp))
+                Icon(Icons.Default.SkipNext, contentDescription = "Next", tint = Color(0xFFCBD5E1), modifier = Modifier.size(16.dp))
             }
         }
+      }
     }
 }
 
@@ -939,21 +962,31 @@ private fun WaterActionChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF0284C7))
-            .border(1.dp, Color(0xFF7DD3FC), RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+    PixelPanel(
+        modifier = modifier.height(48.dp).clickable(onClick = onClick),
+        fill = Color(0xFF075985),
+        edge = Color(0xFF7DD3FC),
     ) {
         Text(
-            text = "✓ DRANK WATER",
+            "✓ DRANK WATER",
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
             fontSize = 11.sp,
             color = Color.White,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 16.dp),
         )
+    }
+}
+
+@Composable
+private fun PixelGear(color: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val map = arrayOf("..###..", ".#...#.", "#..#..#", "#.#.#.#", "#..#..#", ".#...#.", "..###..")
+        val cell = (size.width / 7f).toInt().coerceAtLeast(1).toFloat()
+        for (y in map.indices) for (x in 0 until 7) if (map[y][x] == '#') {
+            drawRect(color, Offset(x * cell, y * cell), Size(cell, cell))
+        }
+        drawRect(Color(0xFF111622), Offset(cell * 3, cell * 3), Size(cell, cell))
     }
 }
 
@@ -971,41 +1004,21 @@ private fun ApprovalBorderGlow(color: Color) {
     )
 
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val edge = 34.dp.toPx()
-        val strokePx = 3.dp.toPx()
-        val glow = color.copy(alpha = pulse * 0.6f)
-
-        // Top edge
-        drawRect(
-            brush = Brush.verticalGradient(listOf(glow, Color.Transparent), 0f, edge),
-            topLeft = Offset.Zero,
-            size = Size(size.width, edge),
-        )
-        // Bottom edge
-        drawRect(
-            brush = Brush.verticalGradient(listOf(Color.Transparent, glow), size.height - edge, size.height),
-            topLeft = Offset(0f, size.height - edge),
-            size = Size(size.width, edge),
-        )
-        // Left edge
-        drawRect(
-            brush = Brush.horizontalGradient(listOf(glow, Color.Transparent), 0f, edge),
-            topLeft = Offset.Zero,
-            size = Size(edge, size.height),
-        )
-        // Right edge
-        drawRect(
-            brush = Brush.horizontalGradient(listOf(Color.Transparent, glow), size.width - edge, size.width),
-            topLeft = Offset(size.width - edge, 0f),
-            size = Size(edge, size.height),
-        )
-        // Crisp inner perimeter border
-        drawRect(
-            color = color.copy(alpha = pulse),
-            topLeft = Offset(strokePx / 2f, strokePx / 2f),
-            size = Size(size.width - strokePx, size.height - strokePx),
-            style = Stroke(width = strokePx),
-        )
+        val unit = 2.dp.toPx().toInt().coerceAtLeast(1).toFloat()
+        val columns = (size.width / unit).toInt()
+        val rows = (size.height / unit).toInt()
+        val brightCells = (pulse * 4f).toInt().coerceIn(1, 4)
+        for (band in 0 until 4) {
+            val tone = color.copy(alpha = (pulse * (0.58f - band * 0.10f)).coerceAtLeast(0.12f))
+            for (x in 0 until columns) if ((x + band * 3) % 4 < brightCells) {
+                drawRect(tone, Offset(x * unit, band * unit), Size(unit, unit))
+                drawRect(tone, Offset(x * unit, size.height - (band + 1) * unit), Size(unit, unit))
+            }
+            for (y in 4 until rows - 4) if ((y + band * 3) % 4 < brightCells) {
+                drawRect(tone, Offset(band * unit, y * unit), Size(unit, unit))
+                drawRect(tone, Offset(size.width - (band + 1) * unit, y * unit), Size(unit, unit))
+            }
+        }
     }
 }
 
@@ -1015,39 +1028,14 @@ private fun ActivityTicker(
     accentColor: Color,
     modifier: Modifier = Modifier,
 ) {
-    Column(
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0x990A0D14))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-    ) {
-        Text(
-            text = "IN THE BACKGROUND",
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 9.sp,
-            color = accentColor,
-        )
+    PixelPanel(modifier = modifier, fill = Color(0xFF0A0D14), edge = Color(0xFF30394A)) {
+      Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)) {
+        Text("IN THE BACKGROUND", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 9.sp, color = accentColor, maxLines = 1)
         background.activities.take(4).forEach { act ->
-            val icon = when (act.kind) {
-                "download" -> "↓"
-                "upload" -> "↑"
-                "cpu" -> "⚙"
-                "updating" -> "⟳"
-                "disk" -> "▤"
-                "charging" -> "⚡"
-                else -> "•"
-            }
-            Text(
-                text = "$icon ${act.label}",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                color = Color(0xFFE2E8F0),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            val icon = when (act.kind) { "download" -> "D"; "upload" -> "U"; "cpu" -> "C"; "updating" -> "R"; "disk" -> "K"; "charging" -> "P"; else -> "." }
+            Text("$icon ${act.label}", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = Color(0xFFE2E8F0), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+      }
     }
 }
 
@@ -1057,44 +1045,24 @@ private fun ConnectorNodesBar(
     onClick: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0x990A0D14))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-    ) {
-        Text(
-            text = "MESH",
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            fontSize = 9.sp,
-            color = Color(0xFF38BDF8),
-        )
+    PixelPanel(modifier = modifier.height(48.dp).clickable(onClick = onClick), fill = Color(0xFF0A0D14), edge = Color(0xFF30394A), visualHeight = 25.dp) {
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.height(48.dp).padding(horizontal = 8.dp)) {
+        Text("MESH", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 9.sp, color = Color(0xFF38BDF8))
         connector.nodes.forEach { node ->
             val dotColor = if (node.online) Color(0xFF22C55E) else Color(0xFFEF4444)
-            val mainStar = if (node.isMain) "★" else ""
+            val mainMark = if (node.isMain) "*" else ""
             val ping = node.latencyMs?.let { if (it > 0f) " ${it.toInt()}ms" else "" } ?: ""
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(dotColor),
+                    modifier = Modifier.size(5.dp).background(dotColor),
                 )
-                Text(
-                    text = "${node.name}$mainStar$ping",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    color = if (node.online) Color(0xFFE2E8F0) else Color(0xFFFCA5A5),
-                )
+                Text("${node.name}$mainMark$ping", fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = if (node.online) Color(0xFFE2E8F0) else Color(0xFFFCA5A5), maxLines = 1)
             }
         }
+      }
     }
 }
 
@@ -1108,18 +1076,16 @@ private fun VitalsText(
     val wx = state.weather?.let { w ->
         val t = w.tempC?.let { "${it}°C " } ?: ""
         val c = w.condition.replaceFirstChar { it.uppercase() }
-        val city = w.city?.let { " • $it" } ?: ""
-        "  |  $t$c$city"
+        " $t$c"
     } ?: ""
     Text(
         text = "CPU ${state.system.cpuPercent.toInt()}%  |  RAM ${state.system.ramPercent.toInt()}%  |  BAT $batt$plug$wx",
         fontFamily = FontFamily.Monospace,
         fontSize = 11.sp,
-        color = Color(0xFF94A3B8),
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color(0x990A0D14))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+        color = Color(0xFFCBD5E1),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier.clip(RoundedCornerShape(7.dp)).background(Color(0x990A0D14)).padding(horizontal = 8.dp, vertical = 4.dp),
     )
 }
 

@@ -351,6 +351,9 @@ class LayeredStateResolver:
                     "is_day": weather.is_day,
                     "sunrise_min": weather.sunrise_min,
                     "sunset_min": weather.sunset_min,
+                    "wind_speed_kmh": weather.wind_speed_kmh,
+                    "wind_dir_deg": weather.wind_dir_deg,
+                    "weather_code": weather.weather_code,
                 }
                 if weather
                 else None

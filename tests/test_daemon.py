@@ -19,9 +19,23 @@ from daemon.watchers.antigravity import AntigravityStatus
 from daemon.watchers.media import MediaStatus
 from daemon.watchers.notifications import NotificationEvent
 from daemon.watchers.system_telemetry import SystemTelemetryCollector
+from daemon.watchers.weather import WeatherStatus
 
 
 class TestEventBusAndDerived(unittest.TestCase):
+    def test_weather_payload_includes_additive_wind_fields(self) -> None:
+        payload = LayeredStateResolver().build_payload(
+            cfg=ConfigStore(Path("/nonexistent/config.yaml")),
+            agy=AntigravityStatus(), media=MediaStatus(), notif=None,
+            snap=TelemetrySnapshot(), bus=EventBus(),
+            weather=WeatherStatus(
+                condition="cloudy", wind_speed_kmh=18.5, wind_dir_deg=270, weather_code=3,
+            ),
+        )
+        self.assertEqual(payload["weather"]["wind_speed_kmh"], 18.5)
+        self.assertEqual(payload["weather"]["wind_dir_deg"], 270)
+        self.assertEqual(payload["weather"]["weather_code"], 3)
+
     def test_event_bus_bounded_and_priority(self) -> None:
         bus = EventBus(maxlen=4)
         for i in range(6):

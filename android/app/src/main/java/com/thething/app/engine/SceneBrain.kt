@@ -273,6 +273,7 @@ class SceneBrain(private val room: Room) {
         rig.headphonesOn = isMediaPlaying && activeState != "on_call" && activeState != "sleeping"
         env.isListeningMusic = isMediaPlaying
         env.weather = weatherCondition
+        env.primaryState = activeState
         val autoLamp = activeState != "sleeping"
         env.lampOn = env.lampOverride ?: autoLamp
         env.phoneAlert = hasNotification || activeState == "teams_notif"

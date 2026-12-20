@@ -65,6 +65,60 @@ class EngineTest {
     }
 
     @Test
+    fun seededRandomAndFixedClockAreRepeatable() {
+        val a = Rng(42L)
+        val b = Rng(42L)
+        repeat(20) { assertEquals(a.nextLong(), b.nextLong()) }
+
+        val clock = FixedWorldClock(timestampMs = 1_700_000_000_000L, hourFloat = 12.5f)
+        assertEquals(1_700_000_000_000L, clock.nowMs())
+        assertEquals(12.5f, clock.localHourFloat())
+    }
+
+    @Test
+    fun headlessRenderIsRepeatableAndSleepingUsesMoonlitRoom() {
+        val room = Room(216, 100)
+        val clock = FixedWorldClock(timestampMs = 1_700_000_000_000L, hourFloat = 12.5f)
+        val first = room.render(clock, primaryState = "idle")
+        val second = room.render(clock, primaryState = "idle")
+        assertTrue(first.contentEquals(second))
+
+        val sleeping = room.render(clock, primaryState = "sleeping")
+        assertFalse(first.contentEquals(sleeping))
+        assertEquals(room.w * room.h, sleeping.size)
+    }
+
+    @Test
+    fun urgentStatesChangeTheMarqueeFromAmbientTickerText() {
+        val room = Room(216, 100)
+        val clock = FixedWorldClock(timestampMs = 1_700_000_000_000L, hourFloat = 14f)
+        val idle = room.render(clock, primaryState = "idle", ledText = "MUSIC")
+        val calling = room.render(clock, primaryState = "on_call", ledText = "MUSIC")
+        val water = room.render(clock, primaryState = "water_reminder", ledText = "CODING")
+        assertFalse(idle.contentEquals(calling))
+        assertFalse(idle.contentEquals(water))
+    }
+
+    @Test
+    fun roomPaletteFitsTheBaseColorBudgetAndPixelFontCoversHudCharset() {
+        assertTrue("Master room palette must stay at or below 64 base colors", RoomPalette.allBaseColors.size <= 64)
+        assertFalse(RoomPalette.allBaseColors.contains(0xFF000000.toInt()))
+        assertFalse(RoomPalette.allBaseColors.contains(0xFFFFFFFF.toInt()))
+        val charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789?!.:-"
+        for (ch in charset) {
+            val glyph = PixelFont.glyph(ch)
+            assertEquals("Glyph $ch must be five rows", 5, glyph.size)
+            assertTrue("Glyph $ch must be three columns", glyph.all { it.length == 3 })
+        }
+        assertFalse(RoomPalette.shade(RoomPalette.wood[2], -1) == RoomPalette.wood[2])
+        for (palette in PixelPalettes.all) {
+            assertFalse("${palette.id} shadow should be derived", palette.shade == palette.body)
+            assertFalse("${palette.id} highlight should be derived", palette.highlight == palette.body)
+            assertFalse("${palette.id} outline should be derived", palette.outline == palette.body)
+        }
+    }
+
+    @Test
     fun characterRendersAllPosesAndAccessoriesAtLargerScale() {
         val room = Room(216, 100)
         val buf = PixelBuffer(room.w, room.h)

@@ -2,6 +2,14 @@
 
 **Schema Version:** `2.0` (backward-compatible with `ThingState` v1 fields)
 
+## Living Room P0
+
+The Android renderer exposes `WorldClock` and seeded `Rng` primitives plus a headless `Room.render(...)` entry point for repeatable frame simulations. These are app-side foundations and do not change the WebSocket schema. A debug-only broadcast receiver accepts `set_time`, `clear_time`, `set_weather`, `clear_weather`, `freeze`, `overlay`, and `screenshot` commands. The screenshot is written to the app-private file `the-thing-debug.png`.
+
+The LED board derives its label from the current primary state so urgent labels override ambient ticker text. Sleeping forces the moonlit night palette and shows a dim `ZZZ` marquee.
+
+P1 adds a 52-color named material palette, shared 3x5 glyphs, pixel-stepped HUD panels and edge glow, lower-chroma curtains, and room set dressing. The contribution calendar is a fixed visual sample until the additive `activity_35d` field arrives in P2. These changes remain Android-side and leave schema `2.0` unchanged.
+
 ---
 
 ## 1. Three-Layer Data Model
@@ -61,6 +69,8 @@ Each collector implements a supervised `BaseCollector` contract:
 | Filesystem | `watchdog` (inotify) with debounce & noisy-dir exclusions | Event-driven |
 | Antigravity | `mtime`+`size` short-circuit on `presence/*.lock` & `transcript.jsonl` | `1.0s` stat check |
 | Weather | Open-Meteo + ipwho.is (`asyncio.to_thread`) | `30m` cache |
+
+The additive `weather` payload includes condition, temperature, local sunrise/sunset minutes, `wind_speed_kmh`, `wind_dir_deg`, and raw WMO `weather_code`. Missing wind fields remain null, so older daemons and offline weather retain Android defaults.
 
 ---
 
