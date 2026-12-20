@@ -69,6 +69,7 @@ class WebTriggerServer:
         self._alert_text: str = "ALERT!"
         self._alert_id: Optional[str] = None
         self._alert_buzzer: bool = True
+        self._active_delivery_id: Optional[str] = None
 
     def start(self) -> None:
         if self._server is None:
@@ -91,9 +92,12 @@ class WebTriggerServer:
             if self.health:
                 self.health.record_error(str(exc))
 
-    def dismiss_alert(self) -> None:
+    def dismiss_alert(self) -> Optional[str]:
+        delivery_id = self._active_delivery_id
         self._alert_active_until = None
         self._alert_id = None
+        self._active_delivery_id = None
+        return delivery_id
 
     def trigger_alert(
         self,
@@ -101,6 +105,7 @@ class WebTriggerServer:
         ttl_sec: Optional[float] = None,
         buzzer: bool = True,
         now: Optional[float] = None,
+        delivery_id: Optional[str] = None,
     ) -> str:
         ts = time.time() if now is None else now
         safe_msg = sanitize_led_message(message, "ALERT!")
@@ -116,6 +121,7 @@ class WebTriggerServer:
         self._alert_text = safe_msg
         self._alert_id = aid
         self._alert_buzzer = bool(buzzer)
+        self._active_delivery_id = delivery_id or None
         self.bus.emit(
             NormalizedEvent(
                 "web.alert",
@@ -148,6 +154,7 @@ class WebTriggerServer:
             }
 
         self._alert_id = None
+        self._active_delivery_id = None
         if snap.screen_locked or snap.system_suspending:
             return {"mode": "off", "text": "", "alert_id": None, "buzzer": False}
 
@@ -243,7 +250,7 @@ class WebTriggerServer:
         if method == "OPTIONS":
             if cors:
                 resp_headers["Access-Control-Allow-Methods"] = "POST, GET, OPTIONS"
-                resp_headers["Access-Control-Allow-Headers"] = "Content-Type, X-Thing-Token"
+                resp_headers["Access-Control-Allow-Headers"] = "Content-Type, X-Thing-Token, X-Thing-Passcode"
                 resp_headers["Access-Control-Max-Age"] = "600"
             return 204, resp_headers, ""
 
@@ -281,8 +288,14 @@ class WebTriggerServer:
         if delivery_id and delivery_id in self._seen_deliveries:
             return 200, resp_headers, json.dumps({"ok": True, "deduplicated": True})
 
+        try:
+            is_loopback = ipaddress.ip_address(peer_ip).is_loopback
+        except ValueError:
+            is_loopback = False
+        is_trusted_relay = bool(is_loopback and delivery_id and not headers.get("origin"))
+
         client_ip = self._resolve_client_ip(headers, peer_ip)
-        if not self._check_rate_limit(client_ip, ts):
+        if not is_trusted_relay and not self._check_rate_limit(client_ip, ts):
             return 429, resp_headers, json.dumps({"error": "rate_limited"})
 
         if delivery_id:
@@ -301,7 +314,13 @@ class WebTriggerServer:
             except Exception:
                 ttl = None
 
-        self.trigger_alert(message=msg, ttl_sec=ttl, buzzer=(kind == "alert"), now=ts)
+        self.trigger_alert(
+            message=msg,
+            ttl_sec=ttl,
+            buzzer=(kind == "alert"),
+            now=ts,
+            delivery_id=delivery_id or None,
+        )
         return 200, resp_headers, json.dumps({"ok": True})
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

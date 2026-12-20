@@ -119,8 +119,34 @@
       justify-content: space-between;
       font-size: 12px;
       color: var(--muted);
-      margin-bottom: 14px;
+      margin-bottom: 10px;
     }
+    .presence-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      margin-bottom: 14px;
+      border-radius: 12px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .presence-state {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .ack-line {
+      font-size: 11px;
+      color: var(--muted);
+      text-align: right;
+    }
+    .ack-line.seen { color: #4ade80; }
     .lock-link {
       background: none;
       border: none;
@@ -251,6 +277,14 @@
         <button id="lockBtn" class="lock-link" type="button">Lock</button>
       </div>
 
+      <div class="presence-bar">
+        <span class="presence-state">
+          <span id="presenceDot" class="dot"></span>
+          <span id="presenceLabel">Checking status...</span>
+        </span>
+        <span id="ackLine" class="ack-line"></span>
+      </div>
+
       <div id="ledPreview" class="led-preview">ALERT!</div>
 
       <button id="alertBtn" class="alert-btn" type="button">Send Alert</button>
@@ -289,6 +323,9 @@
       const unlockBtn = document.getElementById("unlockBtn");
       const lockBtn = document.getElementById("lockBtn");
       const aliasText = document.getElementById("aliasText");
+      const presenceDot = document.getElementById("presenceDot");
+      const presenceLabel = document.getElementById("presenceLabel");
+      const ackLine = document.getElementById("ackLine");
       const healthDot = document.getElementById("healthDot");
       const healthLabel = document.getElementById("healthLabel");
       const ledPreview = document.getElementById("ledPreview");
@@ -300,6 +337,95 @@
       let alias = localStorage.getItem(ALIAS_KEY) || "";
       let cooldownUntil = Number(localStorage.getItem(COOLDOWN_KEY) || "0");
       let countdownTimer = null;
+      let statusTimer = null;
+
+      const STATUS_LABELS = {
+        at_desk: { text: "At desk", dot: "ok" },
+        in_call: { text: "In a call", dot: "wait" },
+        away: { text: "Away", dot: "wait" },
+        locked: { text: "Laptop locked", dot: "" }
+      };
+
+      function formatTime(ms) {
+        if (!ms) return "";
+        try {
+          return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        } catch (_) {
+          return "";
+        }
+      }
+
+      async function fetchStatus() {
+        if (!passcode || document.hidden) return;
+        try {
+          const res = await fetch(apiBase + "/api/v1/status", {
+            method: "GET",
+            mode: "cors",
+            cache: "no-store",
+            headers: { "X-Thing-Passcode": passcode }
+          });
+          if (res.status === 401) {
+            lockOut("Session expired. Please enter passcode again.");
+            return;
+          }
+          if (!res.ok) {
+            if (presenceLabel.textContent === "Checking status...") {
+              presenceDot.className = "dot";
+              presenceLabel.textContent = "Status unavailable";
+            }
+            return;
+          }
+          const data = await res.json();
+          if (data.daemonConnected === false) {
+            healthDot.className = "dot wait";
+            healthLabel.textContent = "Standby";
+          } else {
+            healthDot.className = "dot ok";
+            healthLabel.textContent = "Online";
+          }
+          const info = data.daemonConnected ? STATUS_LABELS[data.status] : null;
+          if (info) {
+            presenceDot.className = "dot" + (info.dot ? " " + info.dot : "");
+            presenceLabel.textContent = info.text;
+          } else {
+            presenceDot.className = "dot";
+            presenceLabel.textContent = data.daemonConnected ? "Online" : "Offline";
+          }
+
+          const last = data.lastAlert;
+          if (!last) {
+            ackLine.textContent = "";
+            ackLine.className = "ack-line";
+          } else if (last.dismissedAt) {
+            ackLine.textContent = "Seen at " + formatTime(last.dismissedAt);
+            ackLine.className = "ack-line seen";
+          } else if (last.ackedAt) {
+            ackLine.textContent = "Delivered · waiting";
+            ackLine.className = "ack-line";
+          } else {
+            ackLine.textContent = "Queued";
+            ackLine.className = "ack-line";
+          }
+        } catch (_) {
+          if (presenceLabel.textContent === "Checking status...") {
+            presenceDot.className = "dot";
+            presenceLabel.textContent = "Status unavailable";
+          }
+        }
+      }
+
+      function startStatusPolling() {
+        stopStatusPolling();
+        fetchStatus();
+        statusTimer = setInterval(fetchStatus, 5000);
+      }
+
+      function stopStatusPolling() {
+        if (statusTimer) {
+          clearInterval(statusTimer);
+          statusTimer = null;
+        }
+      }
 
       function setFeedback(text, cls) {
         feedback.textContent = text;
@@ -311,14 +437,20 @@
         aliasText.textContent = "Signed in as " + userAlias;
         authGate.classList.add("hidden");
         controlView.classList.remove("hidden");
+        startStatusPolling();
       }
 
       function lockOut(msg) {
+        stopStatusPolling();
         passcode = "";
         alias = "";
         localStorage.removeItem(PASS_KEY);
         localStorage.removeItem(ALIAS_KEY);
         passInput.value = "";
+        presenceDot.className = "dot";
+        presenceLabel.textContent = "Checking status...";
+        ackLine.textContent = "";
+        ackLine.className = "ack-line";
         controlView.classList.add("hidden");
         authGate.classList.remove("hidden");
         if (msg) setFeedback(msg, "err");
@@ -433,6 +565,7 @@
           if (res.ok) {
             startCooldown(60);
             setFeedback("Alert sent to Suraj's desk!", "ok");
+            fetchStatus();
           } else if (res.status === 401) {
             lockOut("Session expired. Please enter passcode again.");
           } else if (res.status === 429) {
@@ -469,6 +602,10 @@
           const kind = btn.getAttribute("data-kind") || "alert";
           sendTrigger(msg, kind);
         });
+      });
+
+      document.addEventListener("visibilitychange", function () {
+        if (!document.hidden && passcode) fetchStatus();
       });
 
       if (passcode && alias) {

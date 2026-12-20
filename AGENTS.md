@@ -21,7 +21,7 @@
 3. **Cloudflare Worker Relay (`cloudflare-relay/`)**
    - Worker name: `web-trigger-relay` (`https://web-trigger-relay.the-thing-site.workers.dev`).
    - Uses SQLite-backed Durable Object `AlertRelay` (`wrangler.jsonc`, `src/index.js`) for rate limiting (1 req / 60s / IP), alert persistence, and WebSocket hibernation/replay to the daemon.
-   - Routes: `GET /health`, `POST /api/v1/verify`, `POST /api/v1/alert`, `GET /connect` (daemon WSS upgrade, bearer `RELAY_TOKEN`).
+   - Routes: `GET /health`, `POST /api/v1/verify`, `POST /api/v1/alert`, `GET /api/v1/status` (passcode-gated: returns daemon presence `at_desk`/`in_call`/`away`/`locked` and last alert `ackedAt`/`dismissedAt` for that alias), `GET /connect` (daemon WSS upgrade, bearer `RELAY_TOKEN`; also accepts `dismiss` and `status` messages from the daemon).
    - CORS locked to `ALLOWED_ORIGIN`: `https://mochiron-desu.github.io`.
 4. **Static Web Trigger (`docs/index.html`)**
    - GitHub Pages site (`https://mochiron-desu.github.io/the-thing/`) serving a passcode-gated alert button that calls `POST /api/v1/verify` and `POST /api/v1/alert`.

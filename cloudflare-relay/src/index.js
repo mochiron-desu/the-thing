@@ -73,7 +73,8 @@ export default {
     const isPublicApi =
       url.pathname === "/health" ||
       url.pathname === "/api/v1/alert" ||
-      url.pathname === "/api/v1/verify";
+      url.pathname === "/api/v1/verify" ||
+      url.pathname === "/api/v1/status";
     const cors = corsHeaders(origin, env);
 
     // Restrict browser access to your GitHub Pages origin.
@@ -102,6 +103,17 @@ export default {
         return withHeaders(jsonResponse({ error: "invalid_passcode" }, 401), cors);
       }
       return withHeaders(jsonResponse({ ok: true, alias }, 200), cors);
+    }
+
+    if (url.pathname === "/api/v1/status" && request.method === "GET") {
+      const alias = resolvePasscodeAlias(request.headers.get("X-Thing-Passcode") || "", env);
+      if (!alias) {
+        return withHeaders(jsonResponse({ error: "invalid_passcode" }, 401), cors);
+      }
+      const response = await relay.fetch(
+        `https://relay/status?alias=${encodeURIComponent(alias)}`
+      );
+      return withHeaders(response, cors);
     }
 
     if (url.pathname === "/api/v1/alert" && request.method === "POST") {
@@ -190,7 +202,22 @@ export class AlertRelay extends DurableObject {
         client_ip TEXT NOT NULL,
         payload TEXT NOT NULL,
         created_at INTEGER NOT NULL,
-        acked_at INTEGER
+        acked_at INTEGER,
+        dismissed_at INTEGER
+      )
+    `);
+
+    try {
+      this.sql.exec("ALTER TABLE alerts ADD COLUMN dismissed_at INTEGER");
+    } catch {
+      // Column already exists on upgraded DO instances.
+    }
+
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS daemon_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
       )
     `);
   }
@@ -207,6 +234,41 @@ export class AlertRelay extends DurableObject {
         ok: true,
         daemonConnected: this.ctx.getWebSockets().length > 0,
         pendingAlerts: Number(pending),
+      });
+    }
+
+    if (url.pathname === "/status" && request.method === "GET") {
+      const alias = url.searchParams.get("alias") || "";
+      const stateRow = this.sql
+        .exec("SELECT value, updated_at FROM daemon_state WHERE key = 'status'")
+        .toArray()[0];
+
+      const lastAlertRow = alias
+        ? this.sql
+            .exec(
+              `SELECT id, created_at, acked_at, dismissed_at
+               FROM alerts
+               WHERE json_extract(payload, '$.alias') = ?
+               ORDER BY created_at DESC
+               LIMIT 1`,
+              alias
+            )
+            .toArray()[0]
+        : null;
+
+      return jsonResponse({
+        ok: true,
+        daemonConnected: this.ctx.getWebSockets().length > 0,
+        status: stateRow ? stateRow.value : null,
+        statusUpdatedAt: stateRow ? Number(stateRow.updated_at) : null,
+        lastAlert: lastAlertRow
+          ? {
+              id: lastAlertRow.id,
+              createdAt: Number(lastAlertRow.created_at),
+              ackedAt: lastAlertRow.acked_at ? Number(lastAlertRow.acked_at) : null,
+              dismissedAt: lastAlertRow.dismissed_at ? Number(lastAlertRow.dismissed_at) : null,
+            }
+          : null,
       });
     }
 
@@ -360,6 +422,63 @@ export class AlertRelay extends DurableObject {
         Date.now(),
         data.id
       );
+    } else if (data.type === "dismiss" && typeof data.id === "string") {
+      const now = Date.now();
+      const target = this.sql
+        .exec(
+          `SELECT created_at, json_extract(payload, '$.alias') AS alias
+           FROM alerts WHERE id = ?`,
+          data.id
+        )
+        .toArray()[0];
+      if (target && target.alias) {
+        this.sql.exec(
+          `UPDATE alerts
+           SET dismissed_at = ?
+           WHERE dismissed_at IS NULL
+             AND json_extract(payload, '$.alias') = ?
+             AND created_at <= ?`,
+          now,
+          target.alias,
+          target.created_at
+        );
+      } else {
+        this.sql.exec(
+          `UPDATE alerts SET dismissed_at = ? WHERE id = ? AND dismissed_at IS NULL`,
+          now,
+          data.id
+        );
+      }
+    } else if (data.type === "status" && typeof data.status === "string") {
+      const allowed = new Set(["at_desk", "in_call", "away", "locked"]);
+      if (allowed.has(data.status)) {
+        this.sql.exec(
+          `INSERT INTO daemon_state (key, value, updated_at)
+           VALUES ('status', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value = excluded.value,
+             updated_at = excluded.updated_at`,
+          data.status,
+          Date.now()
+        );
+      }
+    }
+  }
+
+  webSocketClose(ws, code) {
+    try {
+      ws.close(code, "Closing");
+    } catch {
+      // Ignore already closed socket.
+    }
+  }
+
+  webSocketError(ws, error) {
+    console.error("Daemon WebSocket error", error);
+    try {
+      ws.close(1011, "WebSocket error");
+    } catch {
+      // Ignore already closed socket.
     }
   }
 }

@@ -201,7 +201,9 @@ class TheThingDaemon:
         elif cmd == "dismiss_recap":
             self.recap.dismiss()
         elif cmd == "dismiss_led_alert":
-            self.web_trigger.dismiss_alert()
+            delivery_id = self.web_trigger.dismiss_alert()
+            if delivery_id:
+                await self.relay_client.send_dismiss(delivery_id)
         elif cmd == "diagnostics":
             await ws.send(
                 json.dumps(
@@ -369,6 +371,16 @@ class TheThingDaemon:
 
             conn_snap = self.connector.snapshot(enabled=conn_enabled)
             led_board = self.web_trigger.led_board_state(self.snap, agy, media, connector=conn_snap, now=now)
+
+            if self.snap.screen_locked or self.snap.system_suspending:
+                presence = "locked"
+            elif self.snap.mic_active:
+                presence = "in_call"
+            elif self.snap.user_idle:
+                presence = "away"
+            else:
+                presence = "at_desk"
+            await self.relay_client.send_status(presence)
 
             payload = self.resolver.build_payload(
                 self.cfg,

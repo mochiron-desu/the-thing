@@ -7,8 +7,9 @@ import os
 import ssl
 import urllib.error
 import urllib.request
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Deque, Dict, Optional
 
 import websockets
 
@@ -83,6 +84,11 @@ class CloudflareRelayClient:
         self.relay_token = (relay_token or os.environ.get("RELAY_TOKEN") or file_env.get("RELAY_TOKEN") or "").strip()
         self.local_alert_url = (local_alert_url or os.environ.get("LOCAL_ALERT_URL") or file_env.get("LOCAL_ALERT_URL") or "http://127.0.0.1:27191/api/v1/alert").strip()
         self._task: Optional[asyncio.Task[None]] = None
+        self._ws: Optional[Any] = None
+        self._send_lock = asyncio.Lock()
+        self._current_status: Optional[str] = None
+        self._last_sent_status: Optional[str] = None
+        self._pending_dismissals: Deque[str] = deque(maxlen=32)
 
     @property
     def configured(self) -> bool:
@@ -104,6 +110,39 @@ class CloudflareRelayClient:
             except asyncio.CancelledError:
                 pass
             self._task = None
+
+    async def _send_json(self, ws: Any, payload: Dict[str, Any]) -> None:
+        raw = json.dumps(payload)
+        async with self._send_lock:
+            await ws.send(raw)
+
+    async def _flush_pending_dismissals(self) -> None:
+        while self._pending_dismissals and self._ws is not None:
+            delivery_id = self._pending_dismissals[0]
+            try:
+                await self._send_json(self._ws, {"type": "dismiss", "id": delivery_id})
+                self._pending_dismissals.popleft()
+                log.info("Relay alert %s dismissed (sent)", delivery_id)
+            except Exception as exc:
+                log.warning("Failed to send dismiss for %s (will retry): %s", delivery_id, exc)
+                break
+
+    async def send_dismiss(self, delivery_id: str) -> None:
+        if not delivery_id:
+            return
+        if delivery_id not in self._pending_dismissals:
+            self._pending_dismissals.append(delivery_id)
+        await self._flush_pending_dismissals()
+
+    async def send_status(self, status: str) -> None:
+        self._current_status = status
+        if self._ws is None or status == self._last_sent_status:
+            return
+        try:
+            await self._send_json(self._ws, {"type": "status", "status": status})
+            self._last_sent_status = status
+        except Exception as exc:
+            log.warning("Failed to send status %s: %s", status, exc)
 
     async def _handle_message(self, ws: Any, raw: str | bytes) -> None:
         if isinstance(raw, bytes):
@@ -127,7 +166,7 @@ class CloudflareRelayClient:
         )
         # Ack on 2xx or permanent 4xx (malformed/rate-limited) so bad messages don't poison the queue
         if 200 <= status < 300 or status in (400, 413, 415, 429):
-            await ws.send(json.dumps({"type": "ack", "id": alert_id}))
+            await self._send_json(ws, {"type": "ack", "id": alert_id})
             if self.health:
                 self.health.event_count += 1
                 self.health.record_ok(0.5, f"relayed {alert_id} (HTTP {status})")
@@ -150,11 +189,19 @@ class CloudflareRelayClient:
                     open_timeout=10,
                 ) as ws:
                     log.info("Connected to Cloudflare relay")
+                    self._ws = ws
+                    self._last_sent_status = None
                     backoff = 2.0
                     if self.health:
                         self.health.record_ok(0.5, "connected")
-                    async for raw in ws:
-                        await self._handle_message(ws, raw)
+                    if self._current_status:
+                        await self.send_status(self._current_status)
+                    await self._flush_pending_dismissals()
+                    try:
+                        async for raw in ws:
+                            await self._handle_message(ws, raw)
+                    finally:
+                        self._ws = None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

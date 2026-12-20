@@ -488,5 +488,134 @@ class TestSensesTelemetry(unittest.TestCase):
         self.assertEqual(len(senses["activity_35d"]), 35)
 
 
+class TestRelayAckAndDaemonCommands(unittest.TestCase):
+    def test_relay_replay_bypasses_local_rate_limit_and_tracks_latest_delivery_id(self) -> None:
+        from daemon.watchers.web_trigger import WebTriggerServer
+
+        bus = EventBus()
+        srv = WebTriggerServer(bus, per_ip_limit=1, per_ip_window_sec=60.0, global_cooldown_sec=6.0)
+
+        # Back-to-back replayed alerts from local relay_client (loopback + X-Relay-Delivery-ID + no Origin)
+        st1, _, _ = srv.process_http_request(
+            "POST",
+            "/api/v1/alert",
+            {
+                "content-type": "application/json",
+                "cf-connecting-ip": "203.0.113.9",
+                "x-relay-delivery-id": "deliv-1",
+            },
+            b'{"kind":"alert","message":"DRINK WATER","alias":"S"}',
+            peer_ip="127.0.0.1",
+            now=1000.0,
+        )
+        st2, _, _ = srv.process_http_request(
+            "POST",
+            "/api/v1/alert",
+            {
+                "content-type": "application/json",
+                "cf-connecting-ip": "203.0.113.9",
+                "x-relay-delivery-id": "deliv-2",
+            },
+            b'{"kind":"alert","message":"CHECK PC","alias":"S"}',
+            peer_ip="127.0.0.1",
+            now=1000.01,
+        )
+        self.assertEqual(st1, 200)
+        self.assertEqual(st2, 200)
+        led = srv.led_board_state(TelemetrySnapshot(), AntigravityStatus(), MediaStatus(), now=1001.0)
+        self.assertEqual(led["text"], "S: CHECK PC")
+        self.assertEqual(srv.dismiss_alert(), "deliv-2")
+        self.assertIsNone(srv.dismiss_alert())
+
+        # Browser requests (with Origin header) on loopback still obey rate limit
+        st3, _, _ = srv.process_http_request(
+            "POST",
+            "/api/v1/alert",
+            {
+                "content-type": "application/json",
+                "origin": "http://localhost:8000",
+                "x-relay-delivery-id": "spoofed-1",
+            },
+            b'{"kind":"alert","message":"ALERT!"}',
+            peer_ip="127.0.0.1",
+            now=2000.0,
+        )
+        st4, _, _ = srv.process_http_request(
+            "POST",
+            "/api/v1/alert",
+            {
+                "content-type": "application/json",
+                "origin": "http://localhost:8000",
+                "x-relay-delivery-id": "spoofed-2",
+            },
+            b'{"kind":"alert","message":"ALERT!"}',
+            peer_ip="127.0.0.1",
+            now=2001.0,
+        )
+        self.assertEqual(st3, 200)
+        self.assertEqual(st4, 429)
+
+        # Finite TTL expiry clears _active_delivery_id
+        srv.trigger_alert("TEMP", ttl_sec=5.0, now=3000.0, delivery_id="deliv-ttl")
+        srv.led_board_state(TelemetrySnapshot(), AntigravityStatus(), MediaStatus(), now=3010.0)
+        self.assertIsNone(srv.dismiss_alert())
+
+    def test_relay_client_queues_dismiss_and_deduplicates_status(self) -> None:
+        import json
+        from daemon.watchers.relay_client import CloudflareRelayClient
+
+        sent: list[dict] = []
+
+        class FakeWs:
+            def __init__(self, fail: bool = False) -> None:
+                self.fail = fail
+
+            async def send(self, raw: str) -> None:
+                if self.fail:
+                    raise RuntimeError("socket closed")
+                sent.append(json.loads(raw))
+
+        async def scenario() -> None:
+            client = CloudflareRelayClient(relay_url="wss://example.workers.dev/connect", relay_token="tok")
+            # While disconnected, dismiss is queued and status is remembered
+            await client.send_status("at_desk")
+            await client.send_dismiss("alert-abc")
+            self.assertEqual(sent, [])
+
+            # Connect fake ws (simulating _loop reconnect flush)
+            client._ws = FakeWs()
+            client._last_sent_status = None
+            await client.send_status(client._current_status or "at_desk")
+            await client._flush_pending_dismissals()
+            # Duplicate status is not resent
+            await client.send_status("at_desk")
+            await client.send_status("in_call")
+
+            self.assertEqual(
+                sent,
+                [
+                    {"type": "status", "status": "at_desk"},
+                    {"type": "dismiss", "id": "alert-abc"},
+                    {"type": "status", "status": "in_call"},
+                ],
+            )
+            self.assertEqual(len(client._pending_dismissals), 0)
+
+        asyncio.run(scenario())
+
+    def test_daemon_dismiss_command_wiring(self) -> None:
+        from daemon.main import TheThingDaemon
+
+        root = Path(__file__).resolve().parent.parent
+        daemon = TheThingDaemon(root / "config.yaml")
+        daemon.web_trigger.trigger_alert("ALERT!", now=100.0, delivery_id="deliv-xyz")
+
+        async def run_cmd() -> None:
+            await daemon._handle_command(None, '{"cmd":"dismiss_led_alert"}')  # type: ignore[arg-type]
+
+        asyncio.run(run_cmd())
+        self.assertIn("deliv-xyz", daemon.relay_client._pending_dismissals)
+
+
 if __name__ == "__main__":
     unittest.main()
