@@ -4,7 +4,7 @@
 
 ## What It Is Made Of
 
-`the-thing` is a laptop-to-phone pixel desk companion with four components:
+`the-thing` is a laptop-to-phone pixel desk companion with five components:
 
 1. **Python Daemon (`daemon/`)**
    - Polls system telemetry, Antigravity status, GNOME lock/idle/window state, media, notifications, hydration schedule, away recap, weather, connector mesh health, and background activity.
@@ -54,9 +54,10 @@ cloudflare-relay/
   src/index.js                      # Worker fetch handler + AlertRelay DO
   .dev.vars.example                 # Placeholder secrets format (no real values)
 docs/
-  index.html                        # GitHub Pages trigger UI + PWA install prompt
-  manifest.webmanifest              # PWA manifest + 192/512 PNG icons
-  sw.js                             # Same-origin app-shell service worker
+  index.html                        # GitHub Pages trigger UI ("The Thing") + PWA install prompt + 30m auto-logout
+  manifest.webmanifest              # Standalone PWA manifest ("The Thing")
+  sw.js                             # Network-first app-shell service worker (bump CACHE version on shell edits)
+  icon-192.png, icon-512.png        # Raster PNG app icons (any + maskable + apple-touch-icon)
 scripts/start.sh                    # Creates .venv if missing, execs daemon.main
 tests/test_daemon.py                # Python unittest suite
 ```
@@ -124,13 +125,30 @@ Secrets are stored in Cloudflare as encrypted write-only values (see `cloudflare
 printf '{"1234":"ALIAS_ONE","5678":"MASTER"}' | npx wrangler secret put PASSCODES_JSON
 ```
 
-Verify passcodes live:
+Verify passcodes and server-enforced 30-minute sessions live:
 
 ```bash
+# 1. Exchange passcode for a 30-minute session token (returns {ok, alias, token, expiresAt, ttlMs})
 curl -s -w "\nHTTP %{http_code}\n" -X POST \
   https://web-trigger-relay.the-thing-site.workers.dev/api/v1/verify \
   -H "X-Thing-Passcode: <code>"
+
+# 2. Poll status or send alert using X-Thing-Session (raw X-Thing-Passcode is rejected with 401)
+curl -s -w "\nHTTP %{http_code}\n" \
+  https://web-trigger-relay.the-thing-site.workers.dev/api/v1/status \
+  -H "X-Thing-Session: <token>"
+
+# 3. Revoke session immediately on lock/logout
+curl -s -w "\nHTTP %{http_code}\n" -X POST \
+  https://web-trigger-relay.the-thing-site.workers.dev/api/v1/logout \
+  -H "X-Thing-Session: <token>"
 ```
+
+### Web Trigger Auth & PWA Notes
+
+- **Server-enforced 30m TTL (`cloudflare-relay/src/index.js`):** `SESSION_TTL_MS` is a strict, non-sliding `30 * 60 * 1000` ms from `/api/v1/verify`. `AlertRelay` SQLite `sessions` stores only `SHA-256(token)`, `SHA-256(passcode)`, `alias`, and `expires_at`. Removing or rotating a code in `PASSCODES_JSON` invalidates its active sessions immediately, and expired tokens return `401 session_expired` before per-IP alert rate limiting runs.
+- **No client passcode storage (`docs/index.html`):** The browser clears legacy `the_thing_passcode`, stores only `the_thing_session` + `the_thing_session_expires_at`, enforces local auto-lock on timer + `visibilitychange`/`focus`/`pageshow`, and calls `POST /api/v1/logout` on lock.
+- **PWA installability & cache (`docs/`):** App title/short name is **The Thing**. `docs/index.html` shows an install banner (`beforeinstallprompt` button on Chromium, Share -> Add to Home Screen instructions on iOS) whenever not running standalone and not yet installed (dismissing snoozes via `sessionStorage` for that tab session only). Bump `CACHE` in `docs/sw.js` when changing `docs/` app-shell assets, and deploy `cloudflare-relay` (`npx wrangler deploy`) alongside any auth route changes.
 
 ## Alert Behavior (Remote Web / LED Board)
 
