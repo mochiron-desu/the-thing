@@ -616,6 +616,31 @@ class TestRelayAckAndDaemonCommands(unittest.TestCase):
         asyncio.run(run_cmd())
         self.assertIn("deliv-xyz", daemon.relay_client._pending_dismissals)
 
+    def test_docs_pwa_installability_contract(self) -> None:
+        import json
+
+        docs_dir = Path(__file__).resolve().parent.parent / "docs"
+        html = (docs_dir / "index.html").read_text(encoding="utf-8")
+        manifest = json.loads((docs_dir / "manifest.webmanifest").read_text(encoding="utf-8"))
+        sw = (docs_dir / "sw.js").read_text(encoding="utf-8")
+
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertEqual(manifest["start_url"], "./")
+        sizes = {icon["sizes"] for icon in manifest["icons"]}
+        self.assertTrue({"192x192", "512x512"}.issubset(sizes))
+        for icon in manifest["icons"]:
+            icon_path = docs_dir / icon["src"].removeprefix("./")
+            self.assertTrue(icon_path.is_file(), f"Missing icon {icon_path}")
+            self.assertTrue(icon_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+        self.assertIn('rel="manifest" href="./manifest.webmanifest"', html)
+        self.assertIn("worker-src 'self'", html)
+        self.assertIn("manifest-src 'self'", html)
+        self.assertIn("beforeinstallprompt", html)
+        self.assertIn("serviceWorker.register", html)
+        self.assertNotIn("ttl_sec", html)
+        self.assertIn('addEventListener("fetch"', sw)
+
 
 if __name__ == "__main__":
     unittest.main()

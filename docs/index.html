@@ -3,7 +3,15 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https: http://127.0.0.1:* http://localhost:*;" />
+  <meta name="theme-color" content="#0b101b" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Ping Suraj" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; worker-src 'self'; manifest-src 'self'; img-src 'self' data:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*;" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
   <title>Ping Suraj's Desk</title>
   <style>
     :root {
@@ -243,6 +251,59 @@
     }
     .feedback.ok { color: #4ade80; }
     .feedback.err { color: #fca5a5; }
+
+    .install-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 11px 12px;
+      margin-bottom: 16px;
+      border-radius: 14px;
+      background: #0f172a;
+      border: 1px solid #1e3a5f;
+    }
+    .install-copy {
+      min-width: 0;
+    }
+    .install-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text);
+      margin-bottom: 2px;
+    }
+    .install-hint {
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+    .install-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .install-btn {
+      padding: 7px 12px;
+      border: 1px solid #38bdf8;
+      border-radius: 10px;
+      background: linear-gradient(180deg, #0284c7 0%, #0369a1 100%);
+      color: #fff;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    .install-dismiss {
+      background: none;
+      border: none;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1;
+      padding: 6px;
+      cursor: pointer;
+    }
   </style>
 </head>
 <body>
@@ -252,6 +313,17 @@
       <div class="status-pill">
         <span id="healthDot" class="dot"></span>
         <span id="healthLabel">Checking...</span>
+      </div>
+    </div>
+
+    <div id="installBanner" class="install-banner hidden" role="region" aria-label="Install app">
+      <div class="install-copy">
+        <div class="install-title">Install App</div>
+        <div id="installHint" class="install-hint">Add to your home screen for 1-tap access.</div>
+      </div>
+      <div class="install-actions">
+        <button id="installBtn" class="install-btn hidden" type="button">Install</button>
+        <button id="installDismiss" class="install-dismiss" type="button" aria-label="Dismiss install prompt">✕</button>
       </div>
     </div>
 
@@ -305,6 +377,8 @@
       const PASS_KEY = "the_thing_passcode";
       const ALIAS_KEY = "the_thing_alias";
       const COOLDOWN_KEY = "the_thing_cooldown_until";
+      const INSTALLED_KEY = "the_thing_pwa_installed";
+      const INSTALL_DISMISSED_KEY = "the_thing_install_dismissed";
 
       const params = new URLSearchParams(window.location.search);
       const paramApi = params.get("api");
@@ -332,6 +406,10 @@
       const alertBtn = document.getElementById("alertBtn");
       const presetBtns = Array.from(document.querySelectorAll(".chip"));
       const feedback = document.getElementById("feedback");
+      const installBanner = document.getElementById("installBanner");
+      const installHint = document.getElementById("installHint");
+      const installBtn = document.getElementById("installBtn");
+      const installDismiss = document.getElementById("installDismiss");
 
       let passcode = localStorage.getItem(PASS_KEY) || "";
       let alias = localStorage.getItem(ALIAS_KEY) || "";
@@ -616,6 +694,96 @@
         countdownTimer = setInterval(updateCooldownUi, 500);
       }
       checkHealth();
+
+      let deferredInstallPrompt = null;
+      const standaloneMq = window.matchMedia ? window.matchMedia("(display-mode: standalone)") : null;
+      const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+      function isRunningStandalone() {
+        return Boolean((standaloneMq && standaloneMq.matches) || window.navigator.standalone === true);
+      }
+
+      function hideInstallBanner() {
+        installBanner.classList.add("hidden");
+      }
+
+      function refreshInstallPrompt() {
+        if (isRunningStandalone()) {
+          localStorage.setItem(INSTALLED_KEY, "1");
+          hideInstallBanner();
+          return;
+        }
+        if (sessionStorage.getItem(INSTALL_DISMISSED_KEY) === "1") {
+          hideInstallBanner();
+          return;
+        }
+        if (deferredInstallPrompt) {
+          installHint.textContent = "Add to your home screen for 1-tap access.";
+          installBtn.classList.remove("hidden");
+          installBanner.classList.remove("hidden");
+          return;
+        }
+        if (localStorage.getItem(INSTALLED_KEY) === "1") {
+          hideInstallBanner();
+          return;
+        }
+        installBtn.classList.add("hidden");
+        installHint.textContent = isIos
+          ? "Tap Share, then \"Add to Home Screen\" for 1-tap access."
+          : "Open your browser menu and tap \"Install app\" or \"Add to Home screen\".";
+        installBanner.classList.remove("hidden");
+      }
+
+      window.addEventListener("beforeinstallprompt", function (e) {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        localStorage.removeItem(INSTALLED_KEY);
+        refreshInstallPrompt();
+      });
+
+      window.addEventListener("appinstalled", function () {
+        deferredInstallPrompt = null;
+        localStorage.setItem(INSTALLED_KEY, "1");
+        hideInstallBanner();
+        setFeedback("App installed!", "ok");
+      });
+
+      if (standaloneMq && standaloneMq.addEventListener) {
+        standaloneMq.addEventListener("change", refreshInstallPrompt);
+      }
+
+      installBtn.addEventListener("click", async function () {
+        if (!deferredInstallPrompt) return;
+        const promptEvent = deferredInstallPrompt;
+        deferredInstallPrompt = null;
+        promptEvent.prompt();
+        const choice = await promptEvent.userChoice.catch(function () { return { outcome: "dismissed" }; });
+        if (choice && choice.outcome === "accepted") {
+          localStorage.setItem(INSTALLED_KEY, "1");
+          hideInstallBanner();
+        } else {
+          sessionStorage.setItem(INSTALL_DISMISSED_KEY, "1");
+          hideInstallBanner();
+        }
+      });
+
+      installDismiss.addEventListener("click", function () {
+        sessionStorage.setItem(INSTALL_DISMISSED_KEY, "1");
+        hideInstallBanner();
+      });
+
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("./sw.js").catch(function () {});
+      }
+
+      if (isRunningStandalone()) {
+        localStorage.setItem(INSTALLED_KEY, "1");
+      } else if (isIos) {
+        refreshInstallPrompt();
+      } else {
+        setTimeout(refreshInstallPrompt, 600);
+      }
     })();
   </script>
 </body>

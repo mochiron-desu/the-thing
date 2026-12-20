@@ -23,8 +23,8 @@
    - Uses SQLite-backed Durable Object `AlertRelay` (`wrangler.jsonc`, `src/index.js`) for rate limiting (1 req / 60s / IP), alert persistence, and WebSocket hibernation/replay to the daemon.
    - Routes: `GET /health`, `POST /api/v1/verify`, `POST /api/v1/alert`, `GET /api/v1/status` (passcode-gated: returns daemon presence `at_desk`/`in_call`/`away`/`locked` and last alert `ackedAt`/`dismissedAt` for that alias), `GET /connect` (daemon WSS upgrade, bearer `RELAY_TOKEN`; also accepts `dismiss` and `status` messages from the daemon).
    - CORS locked to `ALLOWED_ORIGIN`: `https://mochiron-desu.github.io`.
-4. **Static Web Trigger (`docs/index.html`)**
-   - GitHub Pages site (`https://mochiron-desu.github.io/the-thing/`) serving a passcode-gated alert button that calls `POST /api/v1/verify` and `POST /api/v1/alert`.
+4. **Static Web Trigger PWA (`docs/`)**
+   - Installable GitHub Pages PWA (`https://mochiron-desu.github.io/the-thing/`, backed by `docs/index.html`, `docs/manifest.webmanifest`, `docs/sw.js`, and `docs/icon-{192,512}.png`) serving a passcode-gated alert button (`POST /api/v1/verify`, `POST /api/v1/alert`, `GET /api/v1/status`) with an in-app install prompt when not running in standalone mode / not yet installed.
 5. **GNOME Shell Extension (`gnome-extension/`)**
    - Exposes `org.thething.GnomeBridge` over D-Bus for active window category, workspace, and screen lock detection.
 
@@ -53,7 +53,10 @@ cloudflare-relay/
   wrangler.jsonc                    # Worker + Durable Object config
   src/index.js                      # Worker fetch handler + AlertRelay DO
   .dev.vars.example                 # Placeholder secrets format (no real values)
-docs/index.html                     # GitHub Pages trigger UI
+docs/
+  index.html                        # GitHub Pages trigger UI + PWA install prompt
+  manifest.webmanifest              # PWA manifest + 192/512 PNG icons
+  sw.js                             # Same-origin app-shell service worker
 scripts/start.sh                    # Creates .venv if missing, execs daemon.main
 tests/test_daemon.py                # Python unittest suite
 ```
