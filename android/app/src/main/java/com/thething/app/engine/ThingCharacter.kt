@@ -46,12 +46,12 @@ class CharacterRig {
     var headphonesOn = false
 }
 
-private val NOTE_GLYPH = arrayOf(
-    "..##",
-    "..#.",
-    ".##.",
-    "##..",
-    "#...",
+private val SPARKLE_GLYPH = arrayOf(
+    "..#..",
+    "..#..",
+    "#####",
+    "..#..",
+    "..#..",
 )
 
 private val Z_GLYPH = arrayOf(
@@ -273,7 +273,14 @@ fun drawCharacter(
             buf.rect(gx - f * 2, gy - 1 + strum, 2, 2, outline)
             buf.set(gx - f * 2, gy - 1 + strum, body)
             val ny = (t * 4.2f) % 6.5f
-            buf.glyph((cx + 7f).roundToInt(), (headY - 9f - ny).roundToInt(), NOTE_GLYPH, c(0xFFFACC15), 1f - ny / 6.5f)
+            val sx = (cx + 7f).roundToInt()
+            val sy = (headY - 10f - ny).roundToInt()
+            val alpha = 1f - ny / 6.5f
+            buf.glyph(sx, sy, SPARKLE_GLYPH, c(0xFFFDE047), alpha)
+            buf.blend(sx + 2, sy + 2, WHITE, alpha)
+            if ((t * 6f).toInt() % 2 == 0) {
+                buf.blend(sx - 2, sy - 1, c(0xFFFFF6E0), alpha * 0.9f)
+            }
         }
         else -> {
             buf.rect((cx - 6.6f + armSwing).roundToInt(), (bodyY - 1.2f).roundToInt(), 2, 4, outline)
@@ -389,7 +396,14 @@ fun drawCharacter(
             }
         } else if (rig.pose != Pose.GUITAR) {
             val ny = (t * 3.5f) % 6.5f
-            buf.glyph((hx + 7f).roundToInt(), (headY - 10f - ny).roundToInt(), NOTE_GLYPH, accent, 1f - ny / 6.5f)
+            val sx = (hx + 7f).roundToInt()
+            val sy = (headY - 10f - ny).roundToInt()
+            val alpha = 1f - ny / 6.5f
+            buf.glyph(sx, sy, SPARKLE_GLYPH, c(0xFFFDE047), alpha)
+            buf.blend(sx + 2, sy + 2, WHITE, alpha)
+            if ((t * 6f).toInt() % 2 == 0) {
+                buf.blend(sx - 2, sy - 1, c(0xFFFFF6E0), alpha * 0.9f)
+            }
         }
     }
 
