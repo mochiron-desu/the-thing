@@ -1,0 +1,137 @@
+# AGENTS.md — The Thing
+
+> **Maintenance Rule:** Any AI agent modifying architecture, build/deploy steps, config keys, systemd services, Cloudflare Worker routes/secrets structure, alert behavior, or tests **must update this file in the same session** to keep it accurate. Never write real secrets, passcodes, or tokens into this file.
+
+## What It Is Made Of
+
+`the-thing` is a laptop-to-phone pixel desk companion with four components:
+
+1. **Python Daemon (`daemon/`)**
+   - Polls system telemetry, Antigravity status, GNOME lock/idle/window state, media, notifications, hydration schedule, away recap, weather, connector mesh health, and background activity.
+   - Serves live state over WebSocket on `127.0.0.1:27190` (`daemon/main.py`).
+   - Automatically runs `adb reverse tcp:27190 tcp:27190` and launches the Android app when a device connects (`daemon/adb_bridge.py`).
+   - Exposes a hardened local HTTP endpoint on `127.0.0.1:27191` (`POST /api/v1/alert`, `GET /health`) for remote LED alerts (`daemon/watchers/web_trigger.py`).
+   - Connects outbound over WSS to the Cloudflare relay (`daemon/watchers/relay_client.py`), reading `RELAY_URL` and `RELAY_TOKEN` from `~/.config/the-thing/relay.env` (or environment variables).
+2. **Android Companion App (`android/`)**
+   - Kotlin + Jetpack Compose app (`com.thething.app`, entry `MainActivity.kt`, main UI `ThingScreen.kt`).
+   - Renders a `216x100` pixel room and character via `PixelBuffer` / `Room` / `SceneBrain`, plays 8-bit sounds via `RetroSfx.kt`, and connects to the daemon WebSocket over ADB reverse (`ThingSocketClient.kt`).
+   - Interactive props: `MESH_MONITOR`, `LAPTOP`, `NOTIFICATIONS`, `HYDRATION`, `LED_BOARD` (tapping `LED_BOARD` during an alert sends `{"cmd":"dismiss_led_alert"}`), `GUITAR`, `CHAI`.
+3. **Cloudflare Worker Relay (`cloudflare-relay/`)**
+   - Worker name: `web-trigger-relay` (`https://web-trigger-relay.the-thing-site.workers.dev`).
+   - Uses SQLite-backed Durable Object `AlertRelay` (`wrangler.jsonc`, `src/index.js`) for rate limiting (1 req / 60s / IP), alert persistence, and WebSocket hibernation/replay to the daemon.
+   - Routes: `GET /health`, `POST /api/v1/verify`, `POST /api/v1/alert`, `GET /connect` (daemon WSS upgrade, bearer `RELAY_TOKEN`).
+   - CORS locked to `ALLOWED_ORIGIN`: `https://mochiron-desu.github.io`.
+4. **Static Web Trigger (`docs/index.html`)**
+   - GitHub Pages site (`https://mochiron-desu.github.io/the-thing/`) serving a passcode-gated alert button that calls `POST /api/v1/verify` and `POST /api/v1/alert`.
+5. **GNOME Shell Extension (`gnome-extension/`)**
+   - Exposes `org.thething.GnomeBridge` over D-Bus for active window category, workspace, and screen lock detection.
+
+## Directory Map
+
+```text
+config.yaml                         # Hot-reloaded daemon configuration
+daemon/
+  main.py                           # WebSocket server, watcher loop, command router
+  state_engine.py                   # LayeredStateResolver (schema 2.0 payload)
+  events.py                         # EventBus + CapabilityRegistry
+  adb_bridge.py                     # ADB reverse tunnel + auto-launch
+  watchers/
+    web_trigger.py                  # Local HTTP alert server + LED board state
+    relay_client.py                 # Outbound WSS client to Cloudflare relay
+    hydration.py                    # Scheduled water reminders
+    gnome.py, antigravity.py, ...   # Telemetry & event watchers
+android/                            # Gradle + Kotlin Compose Android project
+cloudflare-relay/
+  wrangler.jsonc                    # Worker + Durable Object config
+  src/index.js                      # Worker fetch handler + AlertRelay DO
+  .dev.vars.example                 # Placeholder secrets format (no real values)
+docs/index.html                     # GitHub Pages trigger UI
+scripts/start.sh                    # Creates .venv if missing, execs daemon.main
+tests/test_daemon.py                # Python unittest suite
+```
+
+## Running & Managing the Daemon
+
+The daemon runs as a user systemd service (`~/.config/systemd/user/the-thing.service`, `ExecStart=scripts/start.sh`, `Restart=always`):
+
+```bash
+systemctl --user status the-thing.service
+systemctl --user restart the-thing.service
+journalctl --user -u the-thing.service -n 50 --no-pager
+```
+
+Manual run (if not using systemd):
+
+```bash
+cd /home/surajwork/Coding/misc/the-thing
+./scripts/start.sh
+```
+
+`config.yaml` is hot-reloaded for many settings, but **restart `the-thing.service` after editing Python code or watcher defaults** (such as `web_trigger.default_ttl_sec`).
+
+### Local Relay Credentials
+
+`daemon/watchers/relay_client.py` reads:
+- `~/.config/the-thing/relay.env` (`RELAY_URL=wss://...`, `RELAY_TOKEN=...`, `chmod 600`)
+
+## Testing
+
+```bash
+# Daemon unit tests
+cd /home/surajwork/Coding/misc/the-thing
+.venv/bin/python -m unittest tests/test_daemon.py -v
+
+# Android unit tests + Kotlin compile check
+cd /home/surajwork/Coding/misc/the-thing/android
+./gradlew testDebugUnitTest --no-daemon
+```
+
+## Compiling & Deploying the Android App
+
+```bash
+cd /home/surajwork/Coding/misc/the-thing/android
+adb devices
+./gradlew installDebug --no-daemon
+adb shell am start -n com.thething.app/.MainActivity
+```
+
+## Cloudflare Worker & Secrets
+
+```bash
+cd /home/surajwork/Coding/misc/the-thing/cloudflare-relay
+npx wrangler secret list     # Lists secret names only (values are write-only)
+npx wrangler deploy          # Deploys web-trigger-relay
+```
+
+### Secret Names & Format
+
+Secrets are stored in Cloudflare as encrypted write-only values (see `cloudflare-relay/.dev.vars.example`):
+- `PASSCODES_JSON`: JSON map of `{"<code>": "<alias>"}` checked with constant-time comparison in `src/index.js`. **Updating replaces the entire map**, so always include every existing passcode.
+- `RELAY_TOKEN`: 64-char hex bearer token matching `~/.config/the-thing/relay.env` for `/connect`.
+
+```bash
+printf '{"1234":"ALIAS_ONE","5678":"MASTER"}' | npx wrangler secret put PASSCODES_JSON
+```
+
+Verify passcodes live:
+
+```bash
+curl -s -w "\nHTTP %{http_code}\n" -X POST \
+  https://web-trigger-relay.the-thing-site.workers.dev/api/v1/verify \
+  -H "X-Thing-Passcode: <code>"
+```
+
+## Alert Behavior (Remote Web / LED Board)
+
+- **Persistence (`web_trigger.py` & `config.yaml`):** `web_trigger.default_ttl_sec` is `0.0`, which means remote alerts persist indefinitely until dismissed (`{"cmd":"dismiss_led_alert"}` by tapping `LED_BOARD`). `docs/index.html` must **not** send a hardcoded `ttl_sec` or it overrides persistence.
+- **Unlocked + connected (`ThingScreen.kt`):** Keeps the screen awake/lit and repeats `RetroSfx.playBuzzer()` every `5s` (matching `water_reminder`) until dismissed.
+- **Laptop locked or ADB/socket disconnected:** Plays `RetroSfx.playBuzzer()` **once** for a new `alert_id`, wakes the screen briefly (`2.5s`), then dims back without repeating. If already active when locking/disconnecting, repeating stops and it dims back. Because the daemon persists the alert even while `screen_locked=True`, unlocking resumes persistent alerting.
+- **Mic active (`on_call`):** Daemon sets `led_board.buzzer = false` while keeping the visual alert active.
+
+## Useful Daemon Commands (WebSocket `ws://127.0.0.1:27190`)
+
+- `{"cmd": "ping"}`
+- `{"cmd": "dismiss_led_alert"}` / `{"cmd": "dismiss_water"}` / `{"cmd": "dismiss_notif"}` / `{"cmd": "dismiss_recap"}`
+- `{"cmd": "simulate", "state": "water_reminder", "ttl_sec": 6.0}` (pass `null` to clear)
+- `{"cmd": "simulate_event", "event": "build.succeeded"}`
+- `{"cmd": "diagnostics"}`
