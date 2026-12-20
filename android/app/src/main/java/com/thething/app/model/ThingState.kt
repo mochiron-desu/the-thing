@@ -23,6 +23,22 @@ data class ThingState(
     val hydration: HydrationInfo = HydrationInfo(),
     val recap: RecapInfo = RecapInfo(),
     @SerialName("led_board") val ledBoard: LedBoardInfo = LedBoardInfo(),
+    val senses: SensesInfo = SensesInfo(),
+)
+
+@Serializable
+data class SensesInfo(
+    @SerialName("wind_speed_kmh") val windSpeedKmh: Float? = null,
+    @SerialName("wind_dir_deg") val windDirDeg: Int? = null,
+    @SerialName("weather_code") val weatherCode: Int? = null,
+    @SerialName("is_day") val isDay: Boolean? = null,
+    val sunrise: String? = null,
+    val sunset: String? = null,
+    @SerialName("session_minutes") val sessionMinutes: Float = 0f,
+    @SerialName("build_fail_streak") val buildFailStreak: Int = 0,
+    @SerialName("commits_today") val commitsToday: Int = 0,
+    @SerialName("activity_35d") val activity35d: List<Int> = emptyList(),
+    @SerialName("agent_phase") val agentPhase: String = "idle",
 )
 
 @Serializable
@@ -234,10 +250,12 @@ enum class ConnectionStatus {
 data class ThingCustomization(
     val paletteId: String = "cyber_mint",
     val accessoryId: String = "none",
-    val roomTheme: String = "auto", // auto | night | sunset | cyber
+    val roomTheme: String = "auto", // auto | lofi_night | night | sunset | cyber
     val keepScreenOn: Boolean = true,
     val oledShift: Boolean = true,
     val showVitals: Boolean = true,
     val soundAlerts: Boolean = true,
+    val filmGrain: Boolean = false,
+    val ambientSounds: Boolean = false,
     val previewState: String? = null, // null = live from laptop
 )

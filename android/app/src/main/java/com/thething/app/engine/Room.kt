@@ -1,6 +1,7 @@
 package com.thething.app.engine
 
 import com.thething.app.model.ConnectorNode
+import com.thething.app.world.ActorManager
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -80,8 +81,13 @@ class RoomEnv {
     var shootingStar = -1f
     var isListeningMusic = false
     var weather = "clear"
+    var weatherCode: Int? = null
     var windSpeedKmh = 0f
     var windDirDeg = 0
+    var agentPhase: String = "idle"
+    var sessionMinutes: Float = 0f
+    var filmGrain: Boolean = false
+    var curtainsClosed: Boolean = false
     var accent = c(0xFF38BDF8)
     var thingBody = c(0xFF4BE8B0)
     var deskClutter = 0
@@ -122,6 +128,8 @@ class RoomEnv {
  * Virtual resolution: w x 100.
  */
 class Room(val w: Int, val h: Int) {
+    val actors = ActorManager()
+    private var lastDynamicT = -1f
     // ----- Layout (virtual pixels) -----
     val seamY = 79
     val floorY = 89f
@@ -189,17 +197,21 @@ class Room(val w: Int, val h: Int) {
         minuteOfDay: Int = currentMinuteOfDay(),
         sunriseMin: Int = 390,
         sunsetMin: Int = 1095,
-    ): String = if (theme == "auto") {
-        val m = ((minuteOfDay % 1440) + 1440) % 1440
-        val rise = sunriseMin.coerceIn(240, 540)
-        val set = sunsetMin.coerceIn(900, 1290)
-        when {
-            m in (rise - 45) until (rise + 35) -> "dawn"
-            m in (rise + 35) until (set - 55) -> "day"
-            m in (set - 55) until (set + 45) -> "sunset"
-            else -> "night"
+    ): String = when (theme) {
+        "lofi_night" -> "night"
+        "auto" -> {
+            val m = ((minuteOfDay % 1440) + 1440) % 1440
+            val rise = sunriseMin.coerceIn(240, 540)
+            val set = sunsetMin.coerceIn(900, 1290)
+            when {
+                m in (rise - 45) until (rise + 35) -> "dawn"
+                m in (rise + 35) until (set - 55) -> "day"
+                m in (set - 55) until (set + 45) -> "sunset"
+                else -> "night"
+            }
         }
-    } else theme
+        else -> theme
+    }
 
     private fun buildKeyframes(sunriseMin: Int, sunsetMin: Int): List<TimeKeyframe> {
         val rise = sunriseMin.coerceIn(240, 540)
@@ -349,6 +361,7 @@ class Room(val w: Int, val h: Int) {
         weather: String = "clear",
         sunriseMin: Int? = null,
         sunsetMin: Int? = null,
+        curtainsClosed: Boolean = false,
     ): PixelBuffer {
         val rise = sunriseMin ?: 390
         val set = sunsetMin ?: 1095
@@ -362,7 +375,7 @@ class Room(val w: Int, val h: Int) {
         drawShelf(b)
         drawGuitar(b)
         drawWindowOutside(b, lt)
-        drawCurtains(b)
+        drawCurtains(b, curtainsClosed)
         drawFloor(b, lt.wall)
         drawRug(b)
         drawDesk(b)
@@ -370,7 +383,7 @@ class Room(val w: Int, val h: Int) {
         drawDeskItems(b)
         drawChair(b)
         drawBeanbag(b)
-        applyEnvironmentLighting(b, lit, lt, minuteOfDay, rise, set, weather)
+        applyEnvironmentLighting(b, lit, lt, minuteOfDay, rise, set, weather, curtainsClosed)
         // Lamp LED strip drawn after light so it stays crisp
         b.hline(79, 100, 24, if (lit) c(0xFFFFF4D8) else c(0xFF3A3A44))
         if (lit) b.hline(81, 98, 25, c(0xFFFFE2A8))
@@ -386,16 +399,24 @@ class Room(val w: Int, val h: Int) {
         ledText: String = "CHILL",
     ): IntArray {
         val minute = ((clock.localHourFloat() * 60f).toInt() % 1440 + 1440) % 1440
-        val theme = if (primaryState == "sleeping") "night" else resolveTheme("auto", minute)
+        val theme = resolveTheme("auto", minute)
+        val closed = primaryState == "sleeping"
         val env = RoomEnv().apply {
             this.primaryState = primaryState
             this.weather = weather
             this.ledMode = ledMode
             this.ledText = ledText
-            screen = if (primaryState == "sleeping") ScreenMode.OFF else ScreenMode.IDLE
-            lampOn = primaryState != "sleeping"
+            this.curtainsClosed = closed
+            screen = if (closed) ScreenMode.OFF else ScreenMode.IDLE
+            lampOn = !closed
         }
-        val frame = bake(lit = env.lampOn, theme = theme, minuteOfDay = minute, weather = weather)
+        val frame = bake(
+            lit = env.lampOn,
+            theme = theme,
+            minuteOfDay = minute,
+            weather = weather,
+            curtainsClosed = closed,
+        )
         drawDynamic(frame, clock.nowMs() / 1000f, env, theme, minute)
         return frame.data.copyOf()
     }
@@ -550,10 +571,11 @@ class Room(val w: Int, val h: Int) {
         b.rect(gapX0 + 2, 69, 5, 4, c(0xFF7A3E25)); b.hline(gapX0 + 2, gapX0 + 6, 69, c(0xFF9A5233))
     }
 
-    private fun drawCurtains(b: PixelBuffer) {
+    private fun drawCurtains(b: PixelBuffer, closed: Boolean = false) {
         val deep = RoomPalette.curtain[0]; val light = RoomPalette.curtain[2]; val sheen = RoomPalette.curtain[3]
+        val midSeam = (gapX0 + gapX1) / 2
         for (x in curtainX0 until w) {
-            if (x in gapX0..gapX1) continue
+            if (!closed && x in gapX0..gapX1) continue
             val local = x - curtainX0
             val ph = (local % 7) / 7f
             val s = 0.5f + 0.5f * cos(ph * 2 * PI).toFloat()
@@ -564,18 +586,32 @@ class Room(val w: Int, val h: Int) {
                 if (s > 0.94f && y in 13 until seamY - 2 && (y + local) % 5 in 0..1) col = sheen
                 col = lerpColor(col, deep, (y - 10) / 70f * 0.3f)
                 if (y < 13) col = lerpColor(col, deep, 0.35f)
+                // Horizontal blind slats gently visible behind the narrow closed seam
+                if (closed && x in (midSeam - 1)..(midSeam + 1)) {
+                    val slat = y % 3 == 0
+                    col = if (slat) lerpColor(deep, c(0xFF3A4352), 0.55f) else lerpColor(col, c(0xFF0A0E18), 0.45f)
+                }
                 b.set(x, y, col)
             }
         }
-        // shadow edges at the gap
-        b.vline(gapX0 - 1, 10, seamY, c(0xFF03060F))
-        b.vline(gapX1 + 1, 10, seamY, c(0xFF03060F))
+        if (closed) {
+            b.vline(midSeam, 10, seamY, c(0xFF090C14))
+        } else {
+            // shadow edges at the open gap
+            b.vline(gapX0 - 1, 10, seamY, c(0xFF03060F))
+            b.vline(gapX1 + 1, 10, seamY, c(0xFF03060F))
+        }
         // rod + finial + rings
         b.rect(curtainX0 - 3, 8, w - curtainX0 + 3, 2, c(0xFFD8CFBF))
         b.hline(curtainX0 - 3, w, 9, c(0xFFA69D8E))
         b.ellipse(curtainX0 - 4.5f, 9f, 1.8f, 1.8f, c(0xFFEFE8DA))
         var rx = curtainX0 + 3
-        while (rx < w) { if (rx !in gapX0..gapX1) { b.set(rx, 10, c(0xFF2B2F3A)); b.set(rx, 7, c(0xFF2B2F3A)) }; rx += 7 }
+        while (rx < w) {
+            if (closed || rx !in gapX0..gapX1) {
+                b.set(rx, 10, c(0xFF2B2F3A)); b.set(rx, 7, c(0xFF2B2F3A))
+            }
+            rx += 7
+        }
     }
 
     private fun drawFloor(b: PixelBuffer, wall: Int) {
@@ -785,6 +821,7 @@ class Room(val w: Int, val h: Int) {
         sunriseMin: Int,
         sunsetMin: Int,
         weather: String,
+        curtainsClosed: Boolean = false,
     ) {
         val warmLamp = c(0xFFFFD39A)
         val mx = (gapX0 + gapX1) / 2f
@@ -803,21 +840,21 @@ class Room(val w: Int, val h: Int) {
             "rain", "storm", "snow" -> 0f
             else -> 1f
         }
-        val floorSunStrength = sunFadeIn * sunFadeOut * cloudFactor
+        val floorSunStrength = if (curtainsClosed) 0f else sunFadeIn * sunFadeOut * cloudFactor
         val directSun = c(0xFFFFD670)
         val coreSun = c(0xFFFFEAB0)
         // Keep the beam source anchored inside the gap between the curtains.
         val windowSourceX = mx
-        val isSunWindow = isMorningSun || floorSunStrength > 0.01f
+        val isSunWindow = !curtainsClosed && (isMorningSun || floorSunStrength > 0.01f)
 
         for (y in 0 until h) for (x in 0 until w) {
-            // Leave outside balcony sky pixels crisp and unscaled
-            val isOutsideSky = x in gapX0..gapX1 && y in 10 until seamY
+            // Leave outside balcony sky pixels crisp and unscaled (unless curtains are closed)
+            val isOutsideSky = !curtainsClosed && x in gapX0..gapX1 && y in 10 until seamY
             var col = if (isOutsideSky) b.data[y * w + x] else scaleColor(b.data[y * w + x], ambScale)
 
             // Smooth balcony light cast (no Bayer dot-grid quantize across broad walls)
-            val inCurtain = x in curtainX0 until w && y < seamY && x !in gapX0..gapX1
-            if (!isOutsideSky && !inCurtain && lt.balconyStrength > 0.005f) {
+            val inCurtain = x in curtainX0 until w && y < seamY && (curtainsClosed || x !in gapX0..gapX1)
+            if (!curtainsClosed && !isOutsideSky && !inCurtain && lt.balconyStrength > 0.005f) {
                 val beamCenterX = if (isSunWindow) mx - (y - 35f).coerceAtLeast(0f) * (0.35f + sunProgress * 0.55f) else mx - 6f
                 val dxB = (x - beamCenterX)
                 val dyB = (y - 48f)
@@ -882,9 +919,19 @@ class Room(val w: Int, val h: Int) {
         sunriseMin: Int? = null,
         sunsetMin: Int? = null,
     ) {
-        drawSky(f, t, env, theme, minuteOfDay, sunriseMin ?: 390, sunsetMin ?: 1095)
-        drawCurtainWind(f, t, env.windSpeedKmh, env.windDirDeg)
-        drawClockHands(f, minuteOfDay)
+        val sr = sunriseMin ?: 390
+        val ss = sunsetMin ?: 1095
+        val dt = if (lastDynamicT < 0f || t < lastDynamicT) 0.033f else (t - lastDynamicT).coerceIn(0f, 0.25f)
+        lastDynamicT = t
+        val isDayNow = minuteOfDay in sr..ss
+        actors.update(dt, isDayNow, env.lampOn, env.weather, gapX0, gapX1)
+
+        if (!env.curtainsClosed) {
+            drawSky(f, t, env, theme, minuteOfDay, sr, ss)
+            actors.drawBehindWindow(f, t, gapX0, gapX1)
+        }
+        val secondOfMin = (t.toInt() % 60 + 60) % 60
+        drawClockHands(f, minuteOfDay, secondOfMin)
         drawACLife(f, t, env)
         drawLedBoard(f, t, env)
         drawGuitarStringsLife(f, t, env)
@@ -897,22 +944,29 @@ class Room(val w: Int, val h: Int) {
         drawTelemetryEffects(f, t, env)
         drawBackgroundActivity(f, t, env)
         drawPropFeedback(f, t, env)
+        actors.drawForeground(f, t, env.lampOn && !actors.lampFlicker)
+        if (actors.lampFlicker && env.lampOn) {
+            f.blendRect(24, 34, 48, 26, BLACK, 0.22f)
+        }
     }
 
-    /** Low contrast moving sheen keeps the curtains alive when outdoor wind is present. */
-    private fun drawCurtainWind(f: PixelBuffer, t: Float, windKmh: Float, windDirDeg: Int) {
-        val strength = ((windKmh - 5f) / 45f).coerceIn(0f, 1f)
-        if (strength <= 0.01f) return
-        val direction = if (windDirDeg in 45..225) -1f else 1f
-        for (x in curtainX0 until w) {
-            if (x in gapX0..gapX1) continue
-            val local = x - curtainX0
-            val wave = sin(t * (0.8f + windKmh / 38f) + local * 0.34f + direction)
-            val y = (34 + wave * 19f).roundToInt().coerceIn(13, seamY - 3)
-            val sheen = if (wave > 0f) c(0xFF91A6CC) else c(0xFF101A34)
-            f.blend(x, y, sheen, strength * 0.32f)
-            if (strength > 0.45f) f.blend(x, y + 1, sheen, strength * 0.16f)
+    /** Dithered contact shadow ellipse under the character that shrinks during pops (PRD 9.3). */
+    fun drawContactShadow(f: PixelBuffer, rig: CharacterRig) {
+        val cx = rig.x.roundToInt()
+        val cy = (rig.y + 1f).roundToInt()
+        val lift = rig.squash.coerceAtLeast(0f)
+        val rx = (6f - lift * 2f).roundToInt().coerceAtLeast(3)
+        for (dx in -rx..rx) {
+            val px = cx + dx
+            if (((px + cy) and 1) == 0 || abs(dx) < rx - 1) {
+                f.blend(px, cy, c(0xFF0E0C18), 0.55f)
+            }
         }
+    }
+
+    /** Apply whole-room state grade, 3-step dithered corner vignette, and optional film grain. */
+    fun drawPostGrade(f: PixelBuffer, t: Float, env: RoomEnv) {
+        StateGrade.apply(f, StateGrade.forState(env.primaryState), t, filmGrain = env.filmGrain)
     }
 
     private fun drawUnderDeskLife(f: PixelBuffer, t: Float, env: RoomEnv) {
@@ -1184,20 +1238,30 @@ class Room(val w: Int, val h: Int) {
                 }
             }
             "rain", "storm" -> {
-                // Storm flash
-                if (wx == "storm" && (t % 7.5f) < 0.12f) {
-                    f.blendRect(gapX0, 10, gapX1 - gapX0 + 1, 52, WHITE, 0.35f)
+                val wmo = env.weatherCode
+                val isThunder = wx == "storm" || wmo in setOf(95, 96, 99)
+                // 2-frame lightning flash for thunderstorms
+                val stormCycle = t % 7.5f
+                if (isThunder && stormCycle < 0.07f) {
+                    f.blendRect(gapX0, 10, gapX1 - gapX0 + 1, 52, WHITE, 0.45f)
+                }
+                val drops = when {
+                    wmo in setOf(51, 53, 56, 61, 80) -> 9
+                    wmo in setOf(65, 82, 95, 96, 99) || wx == "storm" -> 20
+                    else -> 14
                 }
                 val rainCol = c(0xFF7DD3FC)
-                for (i in 0 until 14) {
-                    val rx = gapX0 + (i * 5 + (t * 8f).toInt()) % (gapX1 - gapX0 + 1)
-                    val ry = 10 + ((i * 11 + (t * 36f).toInt()) % 51)
+                for (i in 0 until drops) {
+                    val rx = gapX0 + (hash(i * 13) + (t * 8f).toInt()) % (gapX1 - gapX0 + 1)
+                    val ry = 10 + ((hash(i * 29) + (t * 36f).toInt()) % 51)
                     f.set(rx, ry, rainCol)
                     if (ry + 1 < 62) f.blend(rx - 1, ry + 1, rainCol, 0.55f)
                 }
             }
             "snow" -> {
-                for (i in 0 until 12) {
+                val wmo = env.weatherCode
+                val flakes = if (wmo in setOf(75, 86)) 18 else 12
+                for (i in 0 until flakes) {
                     val sx = gapX0 + ((i * 7 + (sin(t + i) * 2f).toInt() + 20) % (gapX1 - gapX0 + 1))
                     val sy = 10 + ((i * 9 + (t * 10f).toInt()) % 52)
                     f.set(sx, sy, WHITE)
@@ -1216,7 +1280,10 @@ class Room(val w: Int, val h: Int) {
                 f.set(x, y, c(0xFF2A2420))
                 if ((x + sIdx) % 3 == 0) {
                     val idx = x + sIdx * 5
-                    val on = sin(t * 2.1f + idx * 1.37f) > -0.35f
+                    val bulbFreq = 1.2f + (hash(idx * 7) % 19) * 0.11f
+                    val bulbPhase = (hash(idx * 17) % 100) * 0.0628f
+                    val dropout = ((t * 0.35f + bulbPhase).toInt() + hash(idx * 23)) % 17 == 0
+                    val on = !dropout && sin(t * bulbFreq + bulbPhase) > -0.30f
                     val col = bulbCols[idx % bulbCols.size]
                     if (on && fairyGain > 0.2f) {
                         f.set(x, y + 1, lerpColor(c(0xFF5A4A38), col, fairyGain))
@@ -1245,14 +1312,17 @@ class Room(val w: Int, val h: Int) {
         f.set(gapX0 + 6 + sway, 64, leaf); f.set(gapX0 + 4, 68, leaf)
     }
 
-    private fun drawClockHands(f: PixelBuffer, minuteOfDay: Int) {
+    private fun drawClockHands(f: PixelBuffer, minuteOfDay: Int, secondOfMinute: Int = 0) {
         val min = minuteOfDay % 60
         val hr = (minuteOfDay / 60) % 12 + min / 60f
         val ma = (min / 60f) * 2 * PI - PI / 2
         val ha = (hr / 12f) * 2 * PI - PI / 2
+        val sa = (secondOfMinute / 60f) * 2 * PI - PI / 2
         val cx = clockX; val cy = clockY
         f.line(cx, cy, (cx + cos(ma) * 3.6).roundToInt(), (cy + sin(ma) * 3.6).roundToInt(), c(0xFF2A2630))
         f.line(cx, cy, (cx + cos(ha) * 2.3).roundToInt(), (cy + sin(ha) * 2.3).roundToInt(), c(0xFFB3202A))
+        // Hard 1 Hz seconds hand tick
+        f.set((cx + cos(sa) * 3.8).roundToInt(), (cy + sin(sa) * 3.8).roundToInt(), RoomPalette.red[2])
     }
 
     private fun ledGlyph(ch: Char): Array<String> = PixelFont.glyph(ch)
@@ -1294,6 +1364,18 @@ class Room(val w: Int, val h: Int) {
             }
         }
 
+        val idleQuip = when {
+            env.sessionMinutes >= 180f -> "3 HRS DEEP"
+            env.primaryState == "idle" && ((t / 90f).toInt() % 3 == 1) -> {
+                val h = currentMinuteOfDay() / 60
+                when {
+                    h in 22..23 || h in 0..4 -> "NIGHT SHIFT"
+                    h in 5..10 -> "GM"
+                    else -> "HYDRATE?"
+                }
+            }
+            else -> env.ledText.ifBlank { "CHILL" }
+        }
         val stateLabel = when (env.primaryState) {
             "on_call" -> "ON CALL"
             "approval_needed" -> "APPROVE"
@@ -1303,10 +1385,10 @@ class Room(val w: Int, val h: Int) {
             "working" -> "CODING"
             "media" -> "MUSIC"
             "sleeping" -> "ZZZ"
-            else -> env.ledText.ifBlank { "CHILL" }
+            else -> idleQuip
         }
         val text = (if (isAlert) env.ledText.ifBlank { "ALERT!" } else stateLabel).uppercase()
-        val blinkOff = isAlert && (t % 0.7f) > 0.52f
+        val blinkOff = (isAlert && (t % 0.7f) > 0.52f) || (!isAlert && !sleeping && (t % 25f) > 24.94f)
         if (blinkOff) return
 
         val ledCol = when {
@@ -1606,25 +1688,35 @@ class Room(val w: Int, val h: Int) {
         f.rect(x0, y0, mw, 2, c(0xFF111B2E))
         f.set(x0 + 1, y0, c(0xFF38BDF8)); f.set(x0 + 3, y0, c(0xFF4ADE80)); f.set(x0 + 5, y0, c(0xFF38BDF8))
 
-        if (!env.connectorAvailable || env.connectorNodes.isEmpty()) {
-            val on = (t % 1.6f) < 0.8f
-            f.hline(x0 + 8, x0 + 17, y0 + 7, c(0xFF1E293B))
-            f.rect(x0 + 12, y0 + 6, 2, 2, if (on) c(0xFF64748B) else c(0xFF334155))
-            return
-        }
-
         val nodes = env.connectorNodes
-        val anyOffline = nodes.any { !it.online }
-        val allSynced = nodes.all { !it.online || it.inSync }
-        val pulse = 0.55f + 0.45f * sin(t * 3.4f)
-
-        // Header overall mesh status LED (top-right)
+        val anyOffline = env.connectorAvailable && nodes.any { !it.online }
+        val allSynced = !env.connectorAvailable || nodes.all { !it.online || it.inSync }
         val hdrLed = when {
             anyOffline -> if ((t % 0.9f) < 0.5f) c(0xFFEF4444) else c(0xFF7F1D1D)
             !allSynced -> c(0xFFF59E0B)
             else -> c(0xFF22C55E)
         }
         f.set(x0 + mw - 2, y0, hdrLed)
+
+        // PRD B3: Right monitor body reflects live agent_phase while preserving mesh header & LED.
+        val phase = env.agentPhase.lowercase()
+        if (phase != "idle") {
+            drawAgentPhasePane(f, x0, y0 + 3, mw, mh - 4, t, phase)
+            return
+        }
+
+        if (!env.connectorAvailable || nodes.isEmpty()) {
+            // Idle slow starfield when no mesh nodes are shown
+            for (i in 0 until 7) {
+                val sx = x0 + 1 + ((hash(i * 19) + (t * 0.6f).toInt()) % (mw - 2))
+                val sy = y0 + 3 + (hash(i * 31) % (mh - 5))
+                val tw = 0.25f + 0.65f * (0.5f + 0.5f * sin(t * 1.1f + i * 1.7f))
+                f.blend(sx, sy, RoomPalette.screenCyan[2], tw)
+            }
+            return
+        }
+
+        val pulse = 0.55f + 0.45f * sin(t * 3.4f)
 
         // Side-by-side node topology cards + live mesh link bridge in between
         if (nodes.size >= 2) {
@@ -1680,6 +1772,69 @@ class Room(val w: Int, val h: Int) {
             val d = sqrt((dx * dx + dy * dy).toFloat())
             val g = glowA * max(0f, 1f - d / 9f)
             if (g > 0.005f) f.add(x, y, glowCol, g)
+        }
+    }
+
+    private fun drawAgentPhasePane(
+        f: PixelBuffer,
+        x0: Int,
+        y0: Int,
+        mw: Int,
+        mh: Int,
+        t: Float,
+        phase: String,
+    ) {
+        val innerX = x0 + 2
+        val innerW = (mw - 4).coerceAtLeast(4)
+        when (phase) {
+            "reading" -> {
+                val scroll = (t * 4f).toInt()
+                for (row in 0 until mh step 2) {
+                    val len = 6 + (hash((row + scroll) * 17) % (innerW - 6).coerceAtLeast(1))
+                    val col = if ((row + scroll) % 4 == 0) RoomPalette.screenCyan[1] else RoomPalette.metal[1]
+                    f.hline(innerX, innerX + len.coerceAtMost(innerW - 1), y0 + row, col)
+                }
+            }
+            "editing" -> {
+                val scroll = (t * 3f).toInt()
+                for (row in 0 until mh step 2) {
+                    val kind = (row + scroll) % 5
+                    val col = when (kind) {
+                        1 -> RoomPalette.screenGreen[1]
+                        2 -> RoomPalette.red[2]
+                        else -> RoomPalette.metal[1]
+                    }
+                    val len = 7 + (hash((row + scroll) * 23) % (innerW - 7).coerceAtLeast(1))
+                    f.set(innerX, y0 + row, if (kind == 1) RoomPalette.screenGreen[2] else if (kind == 2) RoomPalette.red[3] else col)
+                    f.hline(innerX + 2, (innerX + 2 + len).coerceAtMost(x0 + mw - 3), y0 + row, col)
+                }
+            }
+            "running" -> {
+                val scroll = (t * 10f).toInt()
+                for (row in 0 until mh step 2) {
+                    val len = 4 + (hash((row + scroll) * 31) % (innerW - 4).coerceAtLeast(1))
+                    val col = if (row + 2 >= mh) RoomPalette.screenGreen[2] else RoomPalette.screenGreen[0]
+                    f.hline(innerX, (innerX + len).coerceAtMost(x0 + mw - 3), y0 + row, col)
+                }
+            }
+            "thinking" -> {
+                val midY = y0 + mh / 2
+                val activeDot = (t * 4f).toInt() % 3
+                for (i in 0..2) {
+                    val col = if (i == activeDot) RoomPalette.screenCyan[2] else RoomPalette.metal[1]
+                    f.rect(x0 + mw / 2 - 5 + i * 4, midY, 2, 2, col)
+                }
+                if ((t * 3f).toInt() % 2 == 0) {
+                    f.vline(x0 + mw - 5, midY - 1, midY + 2, RoomPalette.screenCyan[1])
+                }
+            }
+            "waiting" -> {
+                val blink = (t * 3.5f).toInt() % 2 == 0
+                val midY = y0 + mh / 2
+                f.hline(innerX, x0 + mw - 4, midY - 2, RoomPalette.screenAmber[0])
+                f.rect(innerX, midY, 2, 3, if (blink) RoomPalette.screenAmber[2] else RoomPalette.screenAmber[0])
+                f.hline(innerX + 4, innerX + 12, midY + 1, RoomPalette.screenAmber[1])
+            }
         }
     }
 

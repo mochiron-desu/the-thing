@@ -249,6 +249,15 @@ private fun CustomizerContent(
         ToggleRow("Sound Alerts", customization.soundAlerts) {
             onUpdate(customization.copy(soundAlerts = it))
         }
+        ToggleRow("Lo-fi Night Look", customization.roomTheme == "lofi_night") {
+            onUpdate(customization.copy(roomTheme = if (it) "lofi_night" else "auto"))
+        }
+        ToggleRow("Film Grain (8 fps)", customization.filmGrain) {
+            onUpdate(customization.copy(filmGrain = it))
+        }
+        ToggleRow("Ambient Sounds", customization.ambientSounds) {
+            onUpdate(customization.copy(ambientSounds = it))
+        }
 
         Spacer(Modifier.height(8.dp))
     }

@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 from daemon.config import ConfigStore
 from daemon.events import EventBus, NormalizedEvent
 from daemon.telemetry import DerivedStateTracker, TelemetrySnapshot
-from daemon.watchers.antigravity import AntigravityStatus
+from daemon.watchers.antigravity import AntigravityStatus, map_agent_phase
 from daemon.watchers.hydration import WaterReminder
 from daemon.watchers.media import MediaStatus
 from daemon.watchers.notifications import NotificationEvent
@@ -358,4 +358,25 @@ class LayeredStateResolver:
                 if weather
                 else None
             ),
+            "senses": {
+                "wind_speed_kmh": weather.wind_speed_kmh if weather else None,
+                "wind_dir_deg": weather.wind_dir_deg if weather else None,
+                "weather_code": weather.weather_code if weather else None,
+                "is_day": weather.is_day if weather else None,
+                "sunrise": (
+                    f"{weather.sunrise_min // 60:02d}:{weather.sunrise_min % 60:02d}"
+                    if weather and weather.sunrise_min is not None
+                    else None
+                ),
+                "sunset": (
+                    f"{weather.sunset_min // 60:02d}:{weather.sunset_min % 60:02d}"
+                    if weather and weather.sunset_min is not None
+                    else None
+                ),
+                "session_minutes": round(snap.session_minutes, 1),
+                "build_fail_streak": snap.build_fail_streak,
+                "commits_today": snap.commits_today,
+                "activity_35d": list(snap.activity_35d),
+                "agent_phase": map_agent_phase(agy),
+            },
         }

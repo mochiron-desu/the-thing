@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import logging
 import os
@@ -36,11 +37,15 @@ class DevHooksWatcher:
         health: Optional[CollectorHealth] = None,
         watched_repos: Optional[List[Path]] = None,
         git_reconcile_sec: float = 15.0,
+        session_idle_reset_min: float = 2.0,
+        activity_days: int = 35,
     ) -> None:
         self.bus = bus
         self.health = health
         self.watched_repos = watched_repos or []
         self.git_reconcile_sec = git_reconcile_sec
+        self.session_idle_reset_sec = max(10.0, float(session_idle_reset_min) * 60.0)
+        self.activity_days = max(1, int(activity_days))
         self.sock_path = default_hook_socket_path()
 
         self.git_repo: Optional[str] = None
@@ -54,9 +59,16 @@ class DevHooksWatcher:
 
         self.build_status: str = "idle"
         self.build_tool: Optional[str] = None
+        self.build_fail_streak: int = 0
         self.test_status: str = "idle"
         self.shell_running_cmd: Optional[str] = None
         self._active_cwd: Optional[Path] = None
+
+        self._session_start_ts: Optional[float] = None
+        self._last_activity_ts: Optional[float] = None
+        self.commits_today: int = 0
+        self.activity_35d: List[int] = [0] * self.activity_days
+        self._last_activity_refresh_ts: float = 0.0
 
         self._server: Optional[asyncio.AbstractServer] = None
         self._git_task: Optional[asyncio.Task[None]] = None
@@ -83,7 +95,27 @@ class DevHooksWatcher:
         except OSError:
             pass
 
-    def apply_to(self, snap: TelemetrySnapshot) -> None:
+    def note_activity(self, active: bool, now: Optional[float] = None) -> None:
+        """Track continuous session duration, resetting after an idle gap >= session_idle_reset_sec."""
+        ts = time.time() if now is None else now
+        if not active:
+            if self._last_activity_ts is not None and (ts - self._last_activity_ts) >= self.session_idle_reset_sec:
+                self._session_start_ts = None
+                self._last_activity_ts = None
+            return
+        if self._last_activity_ts is None or (ts - self._last_activity_ts) >= self.session_idle_reset_sec:
+            self._session_start_ts = ts
+        self._last_activity_ts = ts
+
+    def session_minutes_at(self, now: Optional[float] = None) -> float:
+        if self._session_start_ts is None or self._last_activity_ts is None:
+            return 0.0
+        ts = time.time() if now is None else now
+        if (ts - self._last_activity_ts) >= self.session_idle_reset_sec:
+            return 0.0
+        return max(0.0, (ts - self._session_start_ts) / 60.0)
+
+    def apply_to(self, snap: TelemetrySnapshot, now: Optional[float] = None) -> None:
         snap.git_repo = self.git_repo
         snap.git_branch = self.git_branch
         snap.git_dirty = self.git_dirty
@@ -94,8 +126,12 @@ class DevHooksWatcher:
         snap.git_conflict = self.git_conflict
         snap.build_status = self.build_status
         snap.build_tool = self.build_tool
+        snap.build_fail_streak = self.build_fail_streak
         snap.test_status = self.test_status
         snap.shell_running_cmd = self.shell_running_cmd
+        snap.session_minutes = round(self.session_minutes_at(now), 2)
+        snap.commits_today = self.commits_today
+        snap.activity_35d = list(self.activity_35d)
 
     async def _start_socket(self) -> None:
         try:
@@ -160,6 +196,7 @@ class DevHooksWatcher:
             if cmd in BUILD_TOOLS:
                 self.build_status = "passed" if exit_code == 0 else "failed"
                 self.build_tool = cmd
+                self.build_fail_streak = 0 if exit_code == 0 else self.build_fail_streak + 1
                 self.bus.emit(
                     NormalizedEvent(
                         "build.succeeded" if exit_code == 0 else "build.failed",
@@ -193,7 +230,14 @@ class DevHooksWatcher:
 
         elif ev_type in ("build.started", "build.succeeded", "build.failed"):
             self.build_tool = str(data.get("tool", self.build_tool or "build"))[:32]
-            self.build_status = "running" if ev_type == "build.started" else ("passed" if ev_type == "build.succeeded" else "failed")
+            if ev_type == "build.started":
+                self.build_status = "running"
+            elif ev_type == "build.succeeded":
+                self.build_status = "passed"
+                self.build_fail_streak = 0
+            else:
+                self.build_status = "failed"
+                self.build_fail_streak += 1
             self.bus.emit(NormalizedEvent(ev_type, source, data, priority=70, ttl_sec=6.0))
 
         elif ev_type in ("test.started", "test.passed", "test.failed"):
@@ -261,9 +305,55 @@ class DevHooksWatcher:
         except Exception:
             pass
 
+    async def _refresh_activity_once(self) -> None:
+        days = self.activity_days
+        today = dt.date.today()
+        start_day = today - dt.timedelta(days=days - 1)
+        counts: Dict[str, int] = {}
+        seen_repos = set()
+        repos = list(self.watched_repos)
+        if self._active_cwd is not None:
+            repos.append(self._active_cwd)
+        since_arg = f"{start_day.isoformat()} 00:00:00"
+        for repo in repos:
+            key = str(repo.resolve()) if repo.exists() else str(repo)
+            if key in seen_repos or not (repo / ".git").exists():
+                continue
+            seen_repos.add(key)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "git",
+                    "-C",
+                    str(repo),
+                    "log",
+                    f"--since={since_arg}",
+                    "--format=%ad",
+                    "--date=short",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+                if proc.returncode != 0:
+                    continue
+                for line in out.decode("utf-8", errors="replace").splitlines():
+                    d = line.strip()
+                    if len(d) == 10:
+                        counts[d] = counts.get(d, 0) + 1
+            except Exception:
+                continue
+        buckets = [
+            counts.get((start_day + dt.timedelta(days=i)).isoformat(), 0)
+            for i in range(days)
+        ]
+        self.activity_35d = buckets
+        self.commits_today = buckets[-1] if buckets else 0
+        self._last_activity_refresh_ts = time.monotonic()
+
     async def _git_reconcile_loop(self) -> None:
         while True:
             repo = self._active_cwd or (self.watched_repos[0] if self.watched_repos else None)
             if repo:
                 await self._reconcile_git_once(repo)
+            if self._last_activity_refresh_ts == 0.0 or (time.monotonic() - self._last_activity_refresh_ts) >= 900.0:
+                await self._refresh_activity_once()
             await asyncio.sleep(self.git_reconcile_sec)

@@ -423,5 +423,70 @@ class TestWebTriggerServer(unittest.TestCase):
         self.assertEqual(led_after["text"], "CPU 42%")
 
 
+class TestSensesTelemetry(unittest.TestCase):
+    def test_session_minutes_and_build_fail_streak(self) -> None:
+        from daemon.watchers.dev_hooks import DevHooksWatcher
+
+        bus = EventBus()
+        watcher = DevHooksWatcher(bus, session_idle_reset_min=2.0, activity_days=35)
+
+        watcher.note_activity(True, now=1000.0)
+        watcher.note_activity(True, now=1060.0)
+        self.assertAlmostEqual(watcher.session_minutes_at(now=1120.0), 2.0, places=2)
+
+        # Idle gap >= 2 minutes resets session
+        watcher.note_activity(False, now=1190.0)
+        self.assertEqual(watcher.session_minutes_at(now=1190.0), 0.0)
+
+        # Build fail streak increments and resets on success
+        watcher._process_hook_msg({"type": "build.failed", "data": {"tool": "gradle"}})
+        watcher._process_hook_msg({"type": "build.failed", "data": {"tool": "gradle"}})
+        self.assertEqual(watcher.build_fail_streak, 2)
+        watcher._process_hook_msg({"type": "build.succeeded", "data": {"tool": "gradle"}})
+        self.assertEqual(watcher.build_fail_streak, 0)
+
+        snap = TelemetrySnapshot()
+        watcher.apply_to(snap, now=1190.0)
+        self.assertEqual(len(snap.activity_35d), 35)
+        self.assertEqual(snap.build_fail_streak, 0)
+
+    def test_senses_payload_and_agent_phase_mapping(self) -> None:
+        from daemon.watchers.antigravity import map_agent_phase
+
+        self.assertEqual(map_agent_phase(AntigravityStatus(state="idle", phase="idle")), "idle")
+        self.assertEqual(map_agent_phase(AntigravityStatus(state="working", phase="reading")), "reading")
+        self.assertEqual(map_agent_phase(AntigravityStatus(state="working", phase="coding")), "editing")
+        self.assertEqual(map_agent_phase(AntigravityStatus(state="working", phase="executing")), "running")
+        self.assertEqual(map_agent_phase(AntigravityStatus(state="approval_needed", phase="approval")), "waiting")
+        self.assertEqual(map_agent_phase(AntigravityStatus(state="working", phase="unknown")), "thinking")
+
+        snap = TelemetrySnapshot(session_minutes=12.4, build_fail_streak=3, commits_today=4)
+        payload = LayeredStateResolver().build_payload(
+            cfg=ConfigStore(Path("/nonexistent/config.yaml")),
+            agy=AntigravityStatus(state="working", phase="coding"),
+            media=MediaStatus(),
+            notif=None,
+            snap=snap,
+            bus=EventBus(),
+            weather=WeatherStatus(
+                condition="clear",
+                is_day=True,
+                sunrise_min=390,
+                sunset_min=1110,
+                wind_speed_kmh=14.2,
+                wind_dir_deg=180,
+                weather_code=0,
+            ),
+        )
+        senses = payload["senses"]
+        self.assertEqual(senses["sunrise"], "06:30")
+        self.assertEqual(senses["sunset"], "18:30")
+        self.assertEqual(senses["wind_speed_kmh"], 14.2)
+        self.assertEqual(senses["agent_phase"], "editing")
+        self.assertEqual(senses["build_fail_streak"], 3)
+        self.assertEqual(senses["commits_today"], 4)
+        self.assertEqual(len(senses["activity_35d"]), 35)
+
+
 if __name__ == "__main__":
     unittest.main()

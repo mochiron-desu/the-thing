@@ -52,6 +52,22 @@ def _classify_tool_phase(tool_name: Optional[str]) -> str:
     return "executing"
 
 
+def map_agent_phase(agy: AntigravityStatus) -> str:
+    """Map internal AntigravityStatus to PRD senses.agent_phase enum."""
+    if agy.state == "approval_needed" or agy.phase == "approval":
+        return "waiting"
+    if agy.state == "idle":
+        return "idle"
+    return {
+        "reading": "reading",
+        "coding": "editing",
+        "executing": "running",
+        "testing": "running",
+        "approval": "waiting",
+        "idle": "idle",
+    }.get(agy.phase, "thinking")
+
+
 def inspect_antigravity(
     watch_dirs: List[Path],
     active_window_sec: float = 8.0,

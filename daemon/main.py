@@ -79,11 +79,14 @@ class TheThingDaemon:
             self.caps.register_collector("gnome_wayland"),
             idle_timeout_ms=int(self.cfg.data.get("gnome", {}).get("idle_timeout_ms", 120000)),
         )
+        life_cfg = self.cfg.data.get("life", {})
         self.dev_hooks = DevHooksWatcher(
             self.bus,
             self.caps.register_collector("developer_hooks"),
             watched_repos=self.cfg.watched_repos,
             git_reconcile_sec=float(self.cfg.data.get("developer", {}).get("git_reconcile_sec", 15.0)),
+            session_idle_reset_min=float(life_cfg.get("session_idle_reset_min", 2.0)),
+            activity_days=int(life_cfg.get("activity_days", 35)),
         )
         self.fs_watcher = FilesystemWatcher(
             self.bus,
@@ -261,6 +264,23 @@ class TheThingDaemon:
             "hyd": p["hydration"],
             "recap": p["recap"],
             "led": p["led_board"],
+            "senses": {
+                "wind_bucket": (
+                    int(p["senses"]["wind_speed_kmh"] // 5) * 5
+                    if p.get("senses", {}).get("wind_speed_kmh") is not None
+                    else None
+                ),
+                "wind_dir": p.get("senses", {}).get("wind_dir_deg"),
+                "weather_code": p.get("senses", {}).get("weather_code"),
+                "is_day": p.get("senses", {}).get("is_day"),
+                "sunrise": p.get("senses", {}).get("sunrise"),
+                "sunset": p.get("senses", {}).get("sunset"),
+                "session_min": int(round(p.get("senses", {}).get("session_minutes", 0.0))),
+                "fail_streak": p.get("senses", {}).get("build_fail_streak", 0),
+                "commits_today": p.get("senses", {}).get("commits_today", 0),
+                "activity_35d": p.get("senses", {}).get("activity_35d", []),
+                "agent_phase": p.get("senses", {}).get("agent_phase", "idle"),
+            },
             "temp": int(round(p["telemetry"]["cpu_temp_c"])) if p["telemetry"]["cpu_temp_c"] is not None else None,
         }
         return json.dumps(slim, sort_keys=True, separators=(",", ":"))
@@ -323,6 +343,13 @@ class TheThingDaemon:
             notif_ttl = float(self.cfg.data.get("notifications", {}).get("bubble_ttl_sec", 10.0))
             notif = self.notifs.get_active(ttl_sec=notif_ttl)
             weather = await self.weather.get()
+            user_active = (
+                not self.snap.screen_locked
+                and not self.snap.user_idle
+                and not self.snap.system_suspending
+            ) or agy.state == "working"
+            self.dev_hooks.note_activity(user_active, now=now)
+            self.dev_hooks.apply_to(self.snap, now=now)
             background = self.background.update(self.snap, self.fs_watcher.partial_downloads())
             hyd_enabled = bool(self.cfg.data.get("hydration", {}).get("enabled", True))
             water = self.hydration.poll(self.snap, enabled=hyd_enabled)

@@ -103,6 +103,28 @@ object RetroSfx {
         Note(523.25f, 659.25f, 85, Wave.TRIANGLE, 0.17f),
     )
 
+    fun playPluck() = play(
+        Note(293.66f, 287.0f, 75, Wave.TRIANGLE, 0.18f),
+    )
+
+    fun playBirdChirp() = play(
+        Note(1800f, 2600f, 38, Wave.PULSE25, 0.10f),
+        Note(0f, 0f, 22),
+        Note(2100f, 2950f, 45, Wave.PULSE25, 0.09f),
+    )
+
+    fun playPageFlip() = play(
+        Note(650f, 240f, 28, Wave.NOISE, 0.08f),
+    )
+
+    fun playYawn() = play(
+        Note(440f, 220f, 210, Wave.TRIANGLE, 0.11f),
+    )
+
+    fun playThunder() = play(
+        Note(120f, 48f, 380, Wave.NOISE, 0.18f),
+    )
+
     fun playBuzzer() = play(
         Note(987.77f, 987.77f, 120, Wave.SQUARE, 0.25f),
         Note(0f, 0f, 55),

@@ -91,6 +91,14 @@ Instead of a single mutually exclusive state, the backend resolves and emits a `
 - **Cooldowns & Debouncing**: Minimum 2.0s dwell time before switching `base` activity unless interrupted by high-priority `approval_needed` or `on_call`.
 - **Delta Broadcasting**: WebSocket sends updates only when `layers`, `primary_state`, `reaction`, or quantized telemetry (`>=1%` CPU/RAM/batt or `>=1C`) changes, plus a 15s keepalive heartbeat.
 
+### Additive `senses` Block (Schema 2.0)
+
+Emitted alongside existing fields for the living-room engine (old clients ignore it, new clients default missing fields):
+- Weather: `wind_speed_kmh`, `wind_dir_deg`, `weather_code` (WMO), `is_day`, `sunrise` (`HH:MM`), `sunset` (`HH:MM`).
+- Session & Git: `session_minutes` (resets after `life.session_idle_reset_min`, default `2.0` min), `build_fail_streak`, `commits_today`, `activity_35d` (35-day commit counts across watched repos, refreshed every 15 min).
+- Agent: `agent_phase` (`thinking | reading | editing | running | waiting | idle`).
+- Fingerprint quantization: `session_minutes` per whole minute, `wind_speed_kmh` per 5 km/h bucket, all other fields on change.
+
 ---
 
 ## 5. Language Evaluation Plan

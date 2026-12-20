@@ -181,7 +181,7 @@ fun ThingScreen(
     val bakeTimeBucket = minuteOfDay / 5
     val currentSunriseMin = state.weather?.sunriseMin
     val currentSunsetMin = state.weather?.sunsetMin
-    val resolvedTheme = if (activeState == "sleeping") "night" else room.resolveTheme(
+    val resolvedTheme = room.resolveTheme(
         customization.roomTheme,
         minuteOfDay,
         currentSunriseMin ?: 390,
@@ -191,7 +191,7 @@ fun ThingScreen(
     var currentWeatherCond by remember { mutableStateOf(state.weather?.condition ?: "clear") }
     currentWeatherCond = debugWeather ?: state.weather?.condition ?: "clear"
 
-    val bakedLit = remember(resolvedTheme, bakeTimeBucket, currentWeatherCond, currentSunriseMin, currentSunsetMin) {
+    val bakedLit = remember(resolvedTheme, bakeTimeBucket, currentWeatherCond, currentSunriseMin, currentSunsetMin, isSleeping) {
         room.bake(
             lit = true,
             theme = resolvedTheme,
@@ -199,9 +199,10 @@ fun ThingScreen(
             weather = currentWeatherCond,
             sunriseMin = currentSunriseMin,
             sunsetMin = currentSunsetMin,
+            curtainsClosed = isSleeping,
         )
     }
-    val bakedNight = remember(resolvedTheme, bakeTimeBucket, currentWeatherCond, currentSunriseMin, currentSunsetMin) {
+    val bakedNight = remember(resolvedTheme, bakeTimeBucket, currentWeatherCond, currentSunriseMin, currentSunsetMin, isSleeping) {
         room.bake(
             lit = false,
             theme = resolvedTheme,
@@ -209,6 +210,7 @@ fun ThingScreen(
             weather = currentWeatherCond,
             sunriseMin = currentSunriseMin,
             sunsetMin = currentSunsetMin,
+            curtainsClosed = isSleeping,
         )
     }
     val frameBuf = remember { PixelBuffer(room.w, room.h) }
@@ -227,6 +229,9 @@ fun ThingScreen(
 
     var currentActiveState by remember { mutableStateOf(activeState) }
     currentActiveState = activeState
+
+    var currentIsSleeping by remember { mutableStateOf(isSleeping) }
+    currentIsSleeping = isSleeping
 
     var currentMediaPlaying by remember { mutableStateOf(state.media.playing) }
     currentMediaPlaying = state.media.playing || activeState == "media"
@@ -298,8 +303,8 @@ fun ThingScreen(
             val curMin = DebugControls.minuteOfDay ?: latestMinuteOfDay
             val curRise = latestSunriseMin
             val curSet = latestSunsetMin
-            val curTheme = if (currentActiveState == "sleeping") "night" else
-                room.resolveTheme(customization.roomTheme, curMin, curRise ?: 390, curSet ?: 1095)
+            val curTheme = room.resolveTheme(customization.roomTheme, curMin, curRise ?: 390, curSet ?: 1095)
+            brain.env.curtainsClosed = currentIsSleeping
             brain.env.connectorAvailable = currentConnector.available
             brain.env.connectorNodes = currentConnector.nodes
             brain.env.ledMode = currentLedBoard.mode
@@ -328,11 +333,21 @@ fun ThingScreen(
                 sunsetMin = curSet,
             )
             frameBuf.copyFrom(if (brain.env.lampOn) latestBakedLit else latestBakedNight)
-            brain.env.windSpeedKmh = state.weather?.windSpeedKmh ?: 0f
-            brain.env.windDirDeg = state.weather?.windDirDeg ?: 0
+            brain.env.windSpeedKmh = state.senses.windSpeedKmh ?: state.weather?.windSpeedKmh ?: 0f
+            brain.env.windDirDeg = state.senses.windDirDeg ?: state.weather?.windDirDeg ?: 0
+            brain.env.weatherCode = state.senses.weatherCode ?: state.weather?.weatherCode
+            brain.env.agentPhase = DebugControls.agentPhase ?: state.senses.agentPhase
+            brain.env.sessionMinutes = state.senses.sessionMinutes
+            brain.env.filmGrain = customization.filmGrain
+            DebugControls.pendingSpawnActor?.let { actorKind ->
+                room.actors.spawn(actorKind, room.gapX0, room.gapX1)
+                DebugControls.pendingSpawnActor = null
+            }
             room.drawDynamic(frameBuf, t, brain.env, curTheme, curMin, curRise, curSet)
+            room.drawContactShadow(frameBuf, brain.rig)
             drawCharacter(frameBuf, brain.rig, currentPalette, currentAccessory, t)
             room.drawCarry(frameBuf, brain.rig, brain.env)
+            room.drawPostGrade(frameBuf, t, brain.env)
 
             bitmap.setPixels(frameBuf.data, 0, room.w, 0, 0, room.w, room.h)
             frameTick++
@@ -786,7 +801,10 @@ fun ThingScreen(
         }
 
         if (activeState == "approval_needed" || activeState == "water_reminder" || isLedAlert) {
-            ApprovalBorderGlow(color = if (isLedAlert) Color(0xFFEF4444) else badgeColor)
+            ApprovalBorderGlow(
+                color = if (isLedAlert) Color(0xFFEF4444) else badgeColor,
+                urgent = isLedAlert,
+            )
         }
 
         activeInspector?.let { kind ->
@@ -991,32 +1009,70 @@ private fun PixelGear(color: Color) {
 }
 
 @Composable
-private fun ApprovalBorderGlow(color: Color) {
+private fun ApprovalBorderGlow(color: Color, urgent: Boolean = false) {
     val transition = rememberInfiniteTransition(label = "approvalGlow")
     val pulse by transition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 0.95f,
+        initialValue = if (urgent) 0.15f else 0.25f,
+        targetValue = 1.0f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850),
+            animation = tween(durationMillis = if (urgent) 260 else 480),
             repeatMode = RepeatMode.Reverse,
         ),
         label = "approvalGlowAlpha",
     )
 
+    val coreColor = if (urgent) Color(0xFFFFD0D0) else Color(0xFFFFF6E0)
+
     Canvas(modifier = Modifier.fillMaxSize()) {
-        val unit = 2.dp.toPx().toInt().coerceAtLeast(1).toFloat()
+        val unit = 3.dp.toPx().toInt().coerceAtLeast(1).toFloat()
         val columns = (size.width / unit).toInt()
         val rows = (size.height / unit).toInt()
-        val brightCells = (pulse * 4f).toInt().coerceIn(1, 4)
-        for (band in 0 until 4) {
-            val tone = color.copy(alpha = (pulse * (0.58f - band * 0.10f)).coerceAtLeast(0.12f))
-            for (x in 0 until columns) if ((x + band * 3) % 4 < brightCells) {
-                drawRect(tone, Offset(x * unit, band * unit), Size(unit, unit))
-                drawRect(tone, Offset(x * unit, size.height - (band + 1) * unit), Size(unit, unit))
+        val solidBands = if (urgent) 4 else 3
+        val ditherBands = 4
+        val totalBands = solidBands + ditherBands
+        val brightCells = (pulse * 4f).toInt().coerceIn(if (urgent) 2 else 1, 4)
+
+        for (band in 0 until totalBands) {
+            val isSolid = band < solidBands
+            val alpha = if (isSolid) {
+                if (urgent) {
+                    (0.55f + 0.45f * pulse).coerceIn(0f, 1f)
+                } else {
+                    (0.45f + 0.50f * pulse).coerceIn(0f, 1f)
+                }
+            } else {
+                val falloff = (band - solidBands + 1).toFloat() / (ditherBands + 1).toFloat()
+                (pulse * (0.85f * (1f - falloff))).coerceAtLeast(0.10f)
             }
-            for (y in 4 until rows - 4) if ((y + band * 3) % 4 < brightCells) {
-                drawRect(tone, Offset(band * unit, y * unit), Size(unit, unit))
-                drawRect(tone, Offset(size.width - (band + 1) * unit, y * unit), Size(unit, unit))
+            val bandColor = if (isSolid && band < 2 && pulse > 0.72f) {
+                androidx.compose.ui.graphics.lerp(color, coreColor, (pulse - 0.72f) / 0.28f * (if (urgent) 0.75f else 0.45f))
+            } else {
+                color
+            }
+            val tone = bandColor.copy(alpha = alpha)
+
+            if (isSolid) {
+                drawRect(tone, Offset(0f, band * unit), Size(size.width, unit))
+                drawRect(tone, Offset(0f, size.height - (band + 1) * unit), Size(size.width, unit))
+                drawRect(
+                    tone,
+                    Offset(band * unit, solidBands * unit),
+                    Size(unit, (size.height - 2 * solidBands * unit).coerceAtLeast(0f)),
+                )
+                drawRect(
+                    tone,
+                    Offset(size.width - (band + 1) * unit, solidBands * unit),
+                    Size(unit, (size.height - 2 * solidBands * unit).coerceAtLeast(0f)),
+                )
+            } else {
+                for (x in 0 until columns) if ((x + band * 3) % 4 < brightCells) {
+                    drawRect(tone, Offset(x * unit, band * unit), Size(unit, unit))
+                    drawRect(tone, Offset(x * unit, size.height - (band + 1) * unit), Size(unit, unit))
+                }
+                for (y in totalBands until rows - totalBands) if ((y + band * 3) % 4 < brightCells) {
+                    drawRect(tone, Offset(band * unit, y * unit), Size(unit, unit))
+                    drawRect(tone, Offset(size.width - (band + 1) * unit, y * unit), Size(unit, unit))
+                }
             }
         }
     }

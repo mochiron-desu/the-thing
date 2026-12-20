@@ -100,6 +100,55 @@ class EngineTest {
     }
 
     @Test
+    fun rightMonitorReflectsAgentPhaseAndActorManagerCapsDynamicActors() {
+        val room = Room(216, 100)
+        val env = RoomEnv().apply {
+            screen = ScreenMode.CODE
+            lampOn = true
+            connectorAvailable = false
+        }
+        val base = room.bake(lit = true, theme = "night", minuteOfDay = 120)
+
+        val phases = listOf("idle", "reading", "editing", "running", "thinking", "waiting")
+        val hashes = phases.map { p ->
+            val buf = PixelBuffer(room.w, room.h)
+            buf.copyFrom(base)
+            env.agentPhase = p
+            room.drawDynamic(buf, t = 2.4f, env = env, theme = "night", minuteOfDay = 120)
+            buf.data.contentHashCode()
+        }
+        assertEquals("Each agent_phase should render a distinct right-monitor state", phases.size, hashes.toSet().size)
+
+        val mgr = com.thething.app.world.ActorManager(seed = 99L)
+        mgr.spawn("bird", room.gapX0, room.gapX1)
+        mgr.spawn("moth", room.gapX0, room.gapX1)
+        mgr.spawn("plane", room.gapX0, room.gapX1)
+        mgr.spawn("paper_plane", room.gapX0, room.gapX1)
+        mgr.spawn("bird", room.gapX0, room.gapX1)
+        assertTrue("ActorManager must cap dynamic actors at 4", mgr.activeCount <= 4)
+        mgr.update(dt = 0.5f, isDay = true, lampOn = true, weather = "clear", gapX0 = room.gapX0, gapX1 = room.gapX1)
+        assertEquals("bird", mgr.gazeTarget?.id)
+        assertEquals(0.7f, mgr.gazeTarget?.salience)
+    }
+
+    @Test
+    fun stateGradeLofiNightAndMarqueeQuipsWork() {
+        val room = Room(216, 100)
+        assertEquals("night", room.resolveTheme("lofi_night", minuteOfDay = 720))
+
+        val base = room.bake(lit = true, theme = "night", minuteOfDay = 120)
+        val neutral = PixelBuffer(room.w, room.h).apply { copyFrom(base) }
+        val graded = PixelBuffer(room.w, room.h).apply { copyFrom(base) }
+        StateGrade.apply(neutral, StateGrade.NEUTRAL, t = 1.0f, filmGrain = false)
+        StateGrade.apply(graded, StateGrade.forState("approval_needed"), t = 1.0f, filmGrain = false)
+        assertFalse("StateGrade should tint frame for approval_needed", neutral.data.contentEquals(graded.data))
+
+        val grain = PixelBuffer(room.w, room.h).apply { copyFrom(base) }
+        StateGrade.apply(grain, StateGrade.NEUTRAL, t = 1.0f, filmGrain = true)
+        assertFalse("Film grain should add subtle noise pixels", neutral.data.contentEquals(grain.data))
+    }
+
+    @Test
     fun roomPaletteFitsTheBaseColorBudgetAndPixelFontCoversHudCharset() {
         assertTrue("Master room palette must stay at or below 64 base colors", RoomPalette.allBaseColors.size <= 64)
         assertFalse(RoomPalette.allBaseColors.contains(0xFF000000.toInt()))

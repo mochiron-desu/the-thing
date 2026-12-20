@@ -84,8 +84,12 @@ class TelemetrySnapshot:
     git_conflict: bool = False
     build_status: str = "idle"  # idle | running | passed | failed
     build_tool: Optional[str] = None
+    build_fail_streak: int = 0
     test_status: str = "idle"  # idle | running | passed | failed
     shell_running_cmd: Optional[str] = None
+    session_minutes: float = 0.0
+    commits_today: int = 0
+    activity_35d: List[int] = field(default_factory=lambda: [0] * 35)
 
 
 class DerivedStateTracker:

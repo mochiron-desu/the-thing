@@ -9,6 +9,8 @@ import android.content.pm.ApplicationInfo
 object DebugControls {
     @Volatile var minuteOfDay: Int? = null
     @Volatile var weather: String? = null
+    @Volatile var agentPhase: String? = null
+    @Volatile var pendingSpawnActor: String? = null
     @Volatile var frozen: Boolean = false
     @Volatile var overlay: Boolean = false
     @Volatile var screenshotRequested: Boolean = false
@@ -30,6 +32,9 @@ class DebugReceiver : BroadcastReceiver() {
             "clear_time" -> DebugControls.minuteOfDay = null
             "set_weather" -> DebugControls.weather = intent.getStringExtra("weather")
             "clear_weather" -> DebugControls.weather = null
+            "set_agent_phase" -> DebugControls.agentPhase = intent.getStringExtra("phase")
+            "clear_agent_phase" -> DebugControls.agentPhase = null
+            "spawn_actor" -> DebugControls.pendingSpawnActor = intent.getStringExtra("actor")
             "freeze" -> DebugControls.frozen = intent.getBooleanExtra("enabled", true)
             "overlay" -> DebugControls.overlay = intent.getBooleanExtra("enabled", true)
             "screenshot" -> DebugControls.screenshotRequested = true
