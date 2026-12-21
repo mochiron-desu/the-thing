@@ -16,6 +16,20 @@ class AntigravityStatus:
     current_tool: Optional[str] = None
     detail: Optional[str] = None
     phase: str = "idle"  # idle | thinking | reading | coding | executing | testing | approval
+    source: str = "antigravity"  # antigravity | codex | freebuff
+    last_activity_ts: float = 0.0
+
+
+AGENT_DISPLAY_NAMES = {
+    "antigravity": "Antigravity",
+    "codex": "Codex",
+    "freebuff": "FreeBuff",
+}
+
+
+def agent_display_name(source: Optional[str]) -> str:
+    key = (source or "antigravity").strip().lower()
+    return AGENT_DISPLAY_NAMES.get(key, key.title() or "Antigravity")
 
 
 # Cache transcript tail parse by (path_str -> (mtime, size, List[dict]))
@@ -237,7 +251,12 @@ def inspect_antigravity(
     entries = _read_tail_entries(transcript_path)
     if not entries:
         state = "working" if age <= active_window_sec else "idle"
-        res = AntigravityStatus(state=state, active_sessions=live_session_cnt, phase="thinking" if state == "working" else "idle")
+        res = AntigravityStatus(
+            state=state,
+            active_sessions=live_session_cnt,
+            phase="thinking" if state == "working" else "idle",
+            last_activity_ts=most_recent_mtime,
+        )
         _LAST_STATE[cache_key] = res.state
         return res
 
@@ -255,7 +274,15 @@ def inspect_antigravity(
             # Final assistant text response -> turn complete
             res = AntigravityStatus(state="idle", active_sessions=live_session_cnt, phase="idle")
             if bus and prev_state == "working" and age <= active_window_sec:
-                bus.emit(NormalizedEvent("agent.completed", "antigravity", {"session": conv_id[:8]}, priority=64, ttl_sec=5.0))
+                bus.emit(
+                    NormalizedEvent(
+                        "agent.completed",
+                        "antigravity",
+                        {"session": conv_id[:8], "agent": "Antigravity"},
+                        priority=64,
+                        ttl_sec=5.0,
+                    )
+                )
         elif "ask_question" in tool_names and age >= 1.5 and age <= 600.0:
             res = AntigravityStatus(
                 state="approval_needed",
@@ -365,6 +392,7 @@ def inspect_antigravity(
     else:
         res = AntigravityStatus(state="idle", active_sessions=live_session_cnt, phase="idle")
 
+    res.last_activity_ts = most_recent_mtime
     _LAST_STATE[cache_key] = res.state
     if health:
         health.record_ok((time.perf_counter() - t0) * 1000.0, f"{res.state}/{res.phase} ({res.active_sessions} sess)")

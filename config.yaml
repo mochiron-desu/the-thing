@@ -28,6 +28,18 @@ antigravity:
   active_window_sec: 8.0
   approval_stall_sec: 6.0
 
+agents:
+  codex:
+    enabled: true
+    sessions_dir: "~/.codex/sessions"
+    active_window_sec: 8.0
+    approval_stall_sec: 6.0
+  freebuff:
+    enabled: true
+    desktop_dir: "~/.config/freebuff-desktop"
+    active_window_sec: 8.0
+    approval_stall_sec: 6.0
+
 notifications:
   enabled: true
   priority_apps:

@@ -213,6 +213,7 @@ data class AntigravityInfo(
     @SerialName("current_tool") val currentTool: String? = null,
     val detail: String? = null,
     val phase: String = "idle",
+    val source: String = "antigravity",
 )
 
 @Serializable

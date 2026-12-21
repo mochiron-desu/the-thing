@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 from daemon.config import ConfigStore
 from daemon.events import EventBus, NormalizedEvent
 from daemon.telemetry import DerivedStateTracker, TelemetrySnapshot
-from daemon.watchers.antigravity import AntigravityStatus, map_agent_phase
+from daemon.watchers.antigravity import AntigravityStatus, agent_display_name, map_agent_phase
 from daemon.watchers.hydration import WaterReminder
 from daemon.watchers.media import MediaStatus
 from daemon.watchers.notifications import NotificationEvent
@@ -67,7 +67,7 @@ class LayeredStateResolver:
             mood = water.mood_text
         elif agy.state == "working":
             primary = "working"
-            mood = agy.detail or "Antigravity is cooking..."
+            mood = agy.detail or f"{agent_display_name(agy.source)} is cooking..."
         elif snap.build_status == "running":
             primary = "working"
             mood = f"Building ({snap.build_tool or 'project'})..."
@@ -206,6 +206,7 @@ class LayeredStateResolver:
                 "current_tool": agy.current_tool,
                 "detail": agy.detail,
                 "phase": agy.phase,
+                "source": agy.source,
             },
             "media": {
                 "playing": media.playing,

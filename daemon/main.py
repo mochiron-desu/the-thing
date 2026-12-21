@@ -19,6 +19,7 @@ from daemon.events import CapabilityRegistry, EventBus, NormalizedEvent
 from daemon.recap import AwayRecapTracker
 from daemon.state_engine import LayeredStateResolver
 from daemon.telemetry import TelemetrySnapshot
+from daemon.watchers.agents import inspect_codex, inspect_freebuff, merge_agent_statuses
 from daemon.watchers.antigravity import AntigravityStatus, inspect_antigravity
 from daemon.watchers.audio import AudioWatcher
 from daemon.watchers.connector import ConnectorWatcher
@@ -95,6 +96,8 @@ class TheThingDaemon:
             poll_sec=float(self.cfg.data.get("filesystem", {}).get("poll_sec", 2.5)),
         )
         self.agy_health = self.caps.register_collector("antigravity")
+        self.codex_health = self.caps.register_collector("codex")
+        self.freebuff_health = self.caps.register_collector("freebuff")
         self.weather = WeatherWatcher()
         self.background = BackgroundActivityTracker()
         hyd_cfg = self.cfg.data.get("hydration", {})
@@ -336,6 +339,35 @@ class TheThingDaemon:
                 )
             else:
                 agy = AntigravityStatus()
+
+            agents_cfg = self.cfg.data.get("agents", {})
+            codex_cfg = agents_cfg.get("codex", {})
+            if codex_cfg.get("enabled", True):
+                codex_status = inspect_codex(
+                    sessions_dir=self.cfg.codex_sessions_dir,
+                    active_window_sec=float(codex_cfg.get("active_window_sec", 8.0)),
+                    approval_stall_sec=float(codex_cfg.get("approval_stall_sec", 6.0)),
+                    bus=self.bus,
+                    health=self.codex_health,
+                    now=now,
+                )
+            else:
+                codex_status = AntigravityStatus(source="codex")
+
+            freebuff_cfg = agents_cfg.get("freebuff", {})
+            if freebuff_cfg.get("enabled", True):
+                freebuff_status = inspect_freebuff(
+                    desktop_dir=self.cfg.freebuff_desktop_dir,
+                    active_window_sec=float(freebuff_cfg.get("active_window_sec", 8.0)),
+                    approval_stall_sec=float(freebuff_cfg.get("approval_stall_sec", 6.0)),
+                    bus=self.bus,
+                    health=self.freebuff_health,
+                    now=now,
+                )
+            else:
+                freebuff_status = AntigravityStatus(source="freebuff")
+
+            agy = merge_agent_statuses([agy, codex_status, freebuff_status])
 
             media_cfg = self.cfg.data.get("media", {})
             if media_cfg.get("enabled", True):

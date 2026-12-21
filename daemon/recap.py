@@ -26,6 +26,14 @@ MEANINGFUL_TYPES = {
 }
 
 
+def _agent_label(data: Dict[str, Any], source: Any) -> str:
+    raw = data.get("agent")
+    if not raw:
+        src = str(source or "").strip().lower()
+        raw = "Codex" if src == "codex" else "FreeBuff" if src == "freebuff" else "Antigravity"
+    return _safe_token(raw, "Antigravity")
+
+
 def _safe_token(raw: Any, fallback: str) -> str:
     if not raw:
         return fallback
@@ -158,6 +166,8 @@ class AwayRecapTracker:
                     "count": 1,
                     "ts": round(ev.ts, 1),
                 }
+                if t == "agent.completed":
+                    grouped[key]["agent"] = _agent_label(d, ev.source)
             else:
                 entry["count"] += 1
                 entry["ts"] = round(ev.ts, 1)
@@ -195,7 +205,8 @@ class AwayRecapTracker:
                 label = entry["base_label"]
                 short = entry["short_base"]
             elif entry["kind"] == "agent.completed":
-                label = "Antigravity finished a task" if cnt == 1 else f"Antigravity finished {cnt} tasks"
+                ag = entry.get("agent", "Antigravity")
+                label = f"{ag} finished a task" if cnt == 1 else f"{ag} finished {cnt} tasks"
                 short = "Agent done" if cnt == 1 else f"Agent x{cnt}"
             elif entry["kind"] == "fs.download_complete":
                 label = "Download completed" if cnt == 1 else f"{cnt} downloads completed"
@@ -234,7 +245,8 @@ class AwayRecapTracker:
             tool = _safe_token(data.get("tool"), "tests")
             return (("test.passed", tool), 89, f"Tests passed ({tool})", f"Tests passed ({tool})")
         if ev_type == "agent.completed":
-            return (("agent.completed", "agy"), 88, "Antigravity finished a task", "Agent done")
+            ag = _agent_label(data, "")
+            return (("agent.completed", ag.lower()), 88, f"{ag} finished a task", "Agent done")
         if ev_type == "node.failover":
             to_node = _safe_token(data.get("to"), "main")
             return (("node.failover", to_node), 86, f"Mesh failed over to {to_node}", f"Mesh -> {to_node}")

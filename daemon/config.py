@@ -29,6 +29,20 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "active_window_sec": 8.0,
         "approval_stall_sec": 6.0,
     },
+    "agents": {
+        "codex": {
+            "enabled": True,
+            "sessions_dir": "~/.codex/sessions",
+            "active_window_sec": 8.0,
+            "approval_stall_sec": 6.0,
+        },
+        "freebuff": {
+            "enabled": True,
+            "desktop_dir": "~/.config/freebuff-desktop",
+            "active_window_sec": 8.0,
+            "approval_stall_sec": 6.0,
+        },
+    },
     "notifications": {
         "enabled": True,
         "priority_apps": ["teams", "microsoft teams", "slack", "google chrome", "thunderbird"],
@@ -161,6 +175,14 @@ class ConfigStore:
     @property
     def antigravity_dirs(self) -> List[Path]:
         return [Path(p).expanduser() for p in self.data["antigravity"]["watch_dirs"]]
+
+    @property
+    def codex_sessions_dir(self) -> Path:
+        return Path(str(self.data.get("agents", {}).get("codex", {}).get("sessions_dir", "~/.codex/sessions"))).expanduser()
+
+    @property
+    def freebuff_desktop_dir(self) -> Path:
+        return Path(str(self.data.get("agents", {}).get("freebuff", {}).get("desktop_dir", "~/.config/freebuff-desktop"))).expanduser()
 
     @property
     def watched_repos(self) -> List[Path]:

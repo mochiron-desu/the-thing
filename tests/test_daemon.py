@@ -488,6 +488,169 @@ class TestSensesTelemetry(unittest.TestCase):
         self.assertEqual(len(senses["activity_35d"]), 35)
 
 
+class TestAgentWatchers(unittest.TestCase):
+    def test_codex_rollout_phases_and_completion_event(self) -> None:
+        import json
+        import os
+        import tempfile
+        from daemon.watchers.agents import inspect_codex, merge_agent_statuses
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sessions = Path(tmp) / "sessions"
+            day = sessions / "2026" / "12" / "21"
+            day.mkdir(parents=True)
+            rollout = day / "rollout-2026-12-21T10-00-00-01a29410-e82d-7093-8ab4-af780f62dff1.jsonl"
+
+            def write(rows: list[dict], age_sec: float = 0.5) -> None:
+                rollout.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+                ts = time.time() - age_sec
+                os.utime(rollout, (ts, ts))
+
+            def ri(payload: dict) -> dict:
+                return {"type": "response_item", "payload": payload}
+
+            def ev(ptype: str) -> dict:
+                return {"type": "event_msg", "payload": {"type": ptype}}
+
+            call = ri(
+                {
+                    "type": "custom_tool_call",
+                    "name": "exec",
+                    "call_id": "c1",
+                    "input": 'const r = await tools.exec_command({cmd:"pytest -q",workdir:"/tmp"})',
+                }
+            )
+            write([ev("task_started"), call], age_sec=0.5)
+            st = inspect_codex(sessions, now=time.time())
+            self.assertEqual((st.state, st.phase, st.source, st.current_tool), ("working", "testing", "codex", "exec"))
+
+            out = ri({"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"})
+            write([ev("task_started"), call, out], age_sec=1.0)
+            st = inspect_codex(sessions, now=time.time())
+            self.assertEqual((st.state, st.phase, st.detail), ("working", "testing", "Running pytest"))
+
+            os.utime(rollout, (time.time() - 7.0, time.time() - 7.0))
+            st = inspect_codex(sessions, now=time.time())
+            self.assertEqual((st.state, st.phase), ("working", "thinking"))
+
+            write(
+                [
+                    ev("task_started"),
+                    ri({"type": "function_call", "name": "request_user_input_async", "call_id": "c2"}),
+                ],
+                age_sec=3.0,
+            )
+            st = inspect_codex(sessions, now=time.time())
+            self.assertEqual((st.state, st.phase, st.detail), ("approval_needed", "approval", "Waiting for your input"))
+
+            write([ev("task_started")], age_sec=0.5)
+            inspect_codex(sessions, now=time.time())
+            bus = EventBus()
+            write([ev("task_started"), ri({"type": "message", "role": "assistant", "phase": "final_answer", "content": []})], age_sec=0.5)
+            st = inspect_codex(sessions, bus=bus, now=time.time())
+            self.assertEqual((st.state, st.phase), ("idle", "idle"))
+            completed = [e for e in bus.events if e.type == "agent.completed"]
+            self.assertEqual(len(completed), 1)
+            self.assertEqual(completed[0].source, "codex")
+            self.assertEqual(completed[0].data.get("agent"), "Codex")
+
+            merged = merge_agent_statuses(
+                [
+                    AntigravityStatus(
+                        state="working", active_sessions=1, phase="coding", detail="Editing",
+                        source="antigravity", last_activity_ts=100.0,
+                    ),
+                    AntigravityStatus(
+                        state="approval_needed", active_sessions=2, phase="approval", detail="Waiting",
+                        source="codex", last_activity_ts=90.0,
+                    ),
+                ]
+            )
+            self.assertEqual((merged.state, merged.source, merged.active_sessions), ("approval_needed", "codex", 3))
+            tie = merge_agent_statuses(
+                [
+                    AntigravityStatus(state="working", source="antigravity", last_activity_ts=200.0, active_sessions=1),
+                    AntigravityStatus(state="working", phase="executing", detail="Running", source="freebuff", last_activity_ts=250.0, active_sessions=1),
+                ]
+            )
+            self.assertEqual((tie.state, tie.source, tie.active_sessions), ("working", "freebuff", 2))
+
+    def test_freebuff_device_ops_and_sqlite_states(self) -> None:
+        import json
+        import os
+        import sqlite3
+        import tempfile
+        from daemon.watchers.agents import inspect_freebuff
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # .started with no .json -> command currently running
+            d1 = root / "desktop1"
+            ops = d1 / "state.json.device-operations"
+            ops.mkdir(parents=True)
+            stem = "a" * 64
+            started = ops / f"{stem}.started"
+            started.write_text("hash")
+            ts = time.time() - 1.0
+            os.utime(started, (ts, ts))
+            os.utime(ops, (ts, ts))
+            st = inspect_freebuff(d1, now=time.time())
+            self.assertEqual((st.state, st.phase, st.source), ("working", "executing", "freebuff"))
+
+            # completed op json -> hold phase parsed from command
+            d2 = root / "desktop2"
+            ops2 = d2 / "state.json.device-operations"
+            ops2.mkdir(parents=True)
+            stem2 = "b" * 64
+            (ops2 / f"{stem2}.started").write_text("hash")
+            (ops2 / f"{stem2}.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "value",
+                        "value": [{"type": "json", "value": {"command": "pytest tests", "stdout": "", "exitCode": 0}}],
+                    }
+                )
+            )
+            ts2 = time.time() - 1.0
+            for name in ops2.iterdir():
+                os.utime(name, (ts2, ts2))
+            os.utime(ops2, (ts2, ts2))
+            st = inspect_freebuff(d2, now=time.time())
+            self.assertEqual((st.state, st.phase, st.detail), ("working", "testing", "Running pytest"))
+
+            # SQLite open/running thread -> working/thinking
+            d3 = root / "desktop3"
+            proj = d3 / "projects" / "proj1"
+            proj.mkdir(parents=True)
+            db = proj / "desktop-v2.db"
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "CREATE TABLE threads (id TEXT, status TEXT, turn_state TEXT, attention_reason TEXT, "
+                "title TEXT, last_prompt_at REAL, last_turn_finished_at REAL)"
+            )
+            conn.execute(
+                "INSERT INTO threads VALUES ('t1', 'open', 'running', NULL, 'the-thing', ?, NULL)",
+                (time.time() * 1000.0,),
+            )
+            conn.commit()
+            conn.close()
+            st = inspect_freebuff(d3, now=time.time())
+            self.assertEqual((st.state, st.phase, st.source), ("working", "thinking", "freebuff"))
+            self.assertEqual(st.detail, "Working on the-thing")
+
+            # attention_reason set -> approval_needed
+            conn = sqlite3.connect(db)
+            conn.execute(
+                "INSERT INTO threads VALUES ('t2', 'open', 'idle', 'awaiting_approval', 'other', ?, NULL)",
+                (time.time() * 1000.0,),
+            )
+            conn.commit()
+            conn.close()
+            st = inspect_freebuff(d3, now=time.time())
+            self.assertEqual((st.state, st.phase, st.detail), ("approval_needed", "approval", "Waiting for your input"))
+
+
 class TestRelayAckAndDaemonCommands(unittest.TestCase):
     def test_relay_replay_bypasses_local_rate_limit_and_tracks_latest_delivery_id(self) -> None:
         from daemon.watchers.web_trigger import WebTriggerServer

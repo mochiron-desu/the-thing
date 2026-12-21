@@ -397,7 +397,12 @@ private fun LaptopVitalsPanel(
         KeyValueRow("Memory", "${state.system.ramPercent.roundToInt()}%$ramFree")
         KeyValueRow("Disk / Battery", "${state.telemetry.diskPercent.roundToInt()}% used  |  $batt")
         KeyValueRow("Network", "$netParts  |  $traffic")
-        KeyValueRow("Antigravity", agySummary, if (state.antigravity.state == "approval_needed") Color(0xFFF59E0B) else Color(0xFF4ADE80))
+        val agyLabel = when (state.antigravity.source.lowercase()) {
+            "codex" -> "Codex"
+            "freebuff" -> "FreeBuff"
+            else -> "Antigravity"
+        }
+        KeyValueRow(agyLabel, agySummary, if (state.antigravity.state == "approval_needed") Color(0xFFF59E0B) else Color(0xFF4ADE80))
         KeyValueRow("Git / Build", "$gitInfo  |  build: ${state.telemetry.buildStatus}")
     }
 }

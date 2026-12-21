@@ -7,7 +7,7 @@
 `the-thing` is a laptop-to-phone pixel desk companion with five components:
 
 1. **Python Daemon (`daemon/`)**
-   - Polls system telemetry, Antigravity status, GNOME lock/idle/window state, media, notifications, hydration schedule, away recap, weather, connector mesh health, and background activity.
+   - Polls system telemetry, Antigravity/Codex/FreeBuff agent status, GNOME lock/idle/window state, media, notifications, hydration schedule, away recap, weather, connector mesh health, and background activity.
    - Serves live state over WebSocket on `127.0.0.1:27190` (`daemon/main.py`), including the additive `senses` block (weather wind/WMO/sunrise/sunset, `session_minutes`, `build_fail_streak`, `commits_today`, `activity_35d`, `agent_phase`).
    - Automatically runs `adb reverse tcp:27190 tcp:27190` and launches the Android app when a device connects (`daemon/adb_bridge.py`).
    - Exposes a hardened local HTTP endpoint on `127.0.0.1:27191` (`POST /api/v1/alert`, `GET /health`) for remote LED alerts (`daemon/watchers/web_trigger.py`).
@@ -42,6 +42,7 @@ daemon/
     relay_client.py                 # Outbound WSS client to Cloudflare relay
     hydration.py                    # Scheduled water reminders
     gnome.py, antigravity.py, ...   # Telemetry & event watchers
+    agents.py                       # Codex rollout + FreeBuff device-ops/SQLite trackers + merge_agent_statuses
 android/                            # Gradle + Kotlin Compose Android project
   app/src/main/java/com/thething/app/engine/WorldClock.kt # Injectable clock and deterministic RNG
   app/src/main/java/com/thething/app/engine/RoomPalette.kt # Named material ramps and hue-shifted shade helper
@@ -156,6 +157,15 @@ curl -s -w "\nHTTP %{http_code}\n" -X POST \
 - **Unlocked + connected (`ThingScreen.kt`):** Keeps the screen awake/lit and repeats `RetroSfx.playBuzzer()` every `5s` (matching `water_reminder`) until dismissed.
 - **Laptop locked or ADB/socket disconnected:** Plays `RetroSfx.playBuzzer()` **once** for a new `alert_id`, wakes the screen briefly (`2.5s`), then dims back without repeating. If already active when locking/disconnecting, repeating stops and it dims back. Because the daemon persists the alert even while `screen_locked=True`, unlocking resumes persistent alerting.
 - **Mic active (`on_call`):** Daemon sets `led_board.buzzer = false` while keeping the visual alert active.
+
+## Agent Status Tracking (Antigravity, Codex, FreeBuff)
+
+- **Antigravity (`daemon/watchers/antigravity.py`):** Reads `presence/*.lock` + `transcript.jsonl` tails from `antigravity.watch_dirs`.
+- **Codex (`daemon/watchers/agents.py: inspect_codex`):** Tail-reads the newest `rollout-*.jsonl` under `agents.codex.sessions_dir` (`~/.codex/sessions`, directory scan cached ~2s, tail parse cached by `(mtime, size)`). Maps `task_started`/`reasoning` to `thinking`, `exec`/`apply_patch` tool calls to `executing`/`coding`/`testing` (held ~4.5s after tool output), `request_user_input_async` to `approval_needed`, and `task_complete`/`turn_aborted`/`final_answer` to `idle`.
+- **FreeBuff (`daemon/watchers/agents.py: inspect_freebuff`):** Combines read-only SQLite `projects/*/desktop-v2.db` `threads` rows (`status='open'`: `turn_state='running'` → working, `attention_reason` → approval) with `state.json.device-operations/` (`.started` without matching `.json` = running command; newest op mtime = activity; phase from newest `.json` command). Caches listings/parses by mtime/size.
+- **Merge (`merge_agent_statuses`):** Priority `approval_needed` > `working` (latest `last_activity_ts` wins ties) > `idle`; `active_sessions` is summed; the winning status supplies `source`, `current_tool`, `detail`, and `phase`. The merged status is still emitted in the backward-compatible `antigravity` payload block, which now also has a `source` field (`antigravity` | `codex` | `freebuff`).
+- **Config (`config.yaml`):** `agents.codex` and `agents.freebuff` each have `enabled`, a data path (`sessions_dir` / `desktop_dir`), `active_window_sec`, and `approval_stall_sec`.
+- **Events:** Working→idle transitions emit `agent.completed` with `source` (`codex` / `freebuff`) and data `{session, agent}`; recap labels use the agent name.
 
 ## Useful Daemon Commands (WebSocket `ws://127.0.0.1:27190`)
 
