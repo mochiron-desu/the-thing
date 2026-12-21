@@ -13,12 +13,34 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -71,17 +93,20 @@ fun FacePresenceCamera(
     var hasPermission by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
-    var isEnrolled by remember { mutableStateOf(FaceIdentityRecognizer(context).use { it.isEnrolled() }) }
+    var variantCount by remember { mutableIntStateOf(FaceIdentityRecognizer(context).use { it.variantCount() }) }
+    val isEnrolled = variantCount > 0
     var enrollmentCount by remember { mutableIntStateOf(0) }
     var enrollmentBusy by remember { mutableStateOf(false) }
     var enrollmentError by remember { mutableStateOf<String?>(null) }
     var cameraBound by remember { mutableStateOf(false) }
+    var previewView by remember { mutableStateOf<PreviewView?>(null) }
+    var pendingEnrollment by remember { mutableStateOf<List<FloatArray>>(emptyList()) }
+    var samplePreviews by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         hasPermission = it
     }
     val latestRecognized by rememberUpdatedState(onFaceRecognized)
     val latestTrackingActive = rememberUpdatedState(cameraEnabled)
-    val latestEnrollmentClose by rememberUpdatedState(onEnrollmentDialogClose)
     val latestTrackingState by rememberUpdatedState(onTrackingState)
     val latestEnrollmentBusy = rememberUpdatedState(enrollmentBusy)
 
@@ -105,7 +130,7 @@ fun FacePresenceCamera(
         }
     }
 
-    DisposableEffect(cameraEnabled, hasPermission, lifecycleOwner) {
+    DisposableEffect(cameraEnabled, hasPermission, lifecycleOwner, previewView) {
         if (!cameraEnabled || !hasPermission) return@DisposableEffect onDispose { }
 
         val executor = Executors.newSingleThreadExecutor()
@@ -131,6 +156,9 @@ fun FacePresenceCamera(
                     .setTargetResolution(android.util.Size(640, 480))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
+                val preview = previewView?.let { view ->
+                    Preview.Builder().build().also { it.setSurfaceProvider(view.surfaceProvider) }
+                }
                 analysis.setAnalyzer(executor) { proxy ->
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (now - lastAnalysisMs.get() < 1800L) {
@@ -162,21 +190,22 @@ fun FacePresenceCamera(
                                                 if (collecting.get() || recognizer.isEnrolled()) {
                                                     val embedding = recognizer.embed(crop)
                                                     if (collecting.get()) {
+                                                        val previewBitmap = Bitmap.createScaledBitmap(crop, 88, 88, true).let {
+                                                            if (it === crop) it.copy(Bitmap.Config.ARGB_8888, false) else it
+                                                        }
                                                         val complete = synchronized(samples) {
                                                             samples += embedding
                                                             enrollmentCount = samples.size
+                                                            samplePreviews = samplePreviews + previewBitmap
                                                             if (samples.size >= ENROLLMENT_SAMPLES) {
-                                                                recognizer.enroll(samples.toList())
+                                                                pendingEnrollment = samples.toList()
                                                                 samples.clear()
                                                                 collecting.set(false)
                                                                 true
                                                             } else false
                                                         }
                                                         if (complete) {
-                                                            isEnrolled = true
                                                             enrollmentBusy = false
-                                                            enrollmentError = null
-                                                            latestEnrollmentClose()
                                                         }
                                                     } else {
                                                         val sim = recognizer.similarity(embedding) ?: -1f
@@ -218,7 +247,11 @@ fun FacePresenceCamera(
                     }
                 }
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
+                if (preview == null) {
+                    cameraProvider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
+                } else {
+                    cameraProvider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_FRONT_CAMERA, preview, analysis)
+                }
                 cameraBound = true
                 latestTrackingState("active")
                 Log.i(TAG, "Bound front camera for enrolled face recognition")
@@ -241,54 +274,210 @@ fun FacePresenceCamera(
         }
     }
 
+    val closeEnrollment = {
+        enrollmentBusy = false
+        pendingEnrollment = emptyList()
+        samplePreviews = emptyList()
+        previewView = null
+        onEnrollmentDialogClose()
+    }
+
     if (enrollmentDialogOpen) {
-        AlertDialog(
-            onDismissRequest = {
-                enrollmentBusy = false
-                onEnrollmentDialogClose()
-            },
-            title = { Text("Recognize me at the desk") },
-            text = {
-                Column {
-                    Text(
-                        when {
-                            enrollmentBusy -> "Look at the front camera. Capturing $enrollmentCount of $ENROLLMENT_SAMPLES samples…"
-                            isEnrolled -> "Your face template is stored only on this phone. Camera frames are processed locally and discarded."
-                            else -> "Enroll a few camera samples so The Thing can recognize you instead of reacting to any face."
-                        },
-                    )
-                    enrollmentError?.let { Text("Setup issue: $it") }
-                }
-            },
-            confirmButton = {
-                Button(
-                    enabled = cameraEnabled && hasPermission && !enrollmentBusy,
-                    onClick = {
-                        enrollmentError = null
-                        enrollmentCount = 0
-                        enrollmentBusy = true
-                    },
-                ) { Text(if (isEnrolled) "Re-enroll" else "Enroll me") }
-            },
-            dismissButton = {
-                Column {
-                    if (isEnrolled && !enrollmentBusy) {
-                        OutlinedButton(
-                            onClick = {
-                                FaceIdentityRecognizer(context).use { it.clearEnrollment() }
-                                isEnrolled = false
-                                enrollmentError = null
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text("Forget enrolled face") }
+        Dialog(
+            onDismissRequest = closeEnrollment,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                tonalElevation = 6.dp,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier
+                    .fillMaxWidth(0.92f)
+                    .fillMaxHeight(0.88f),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    // Left: live camera preview
+                    Box(
+                        modifier = Modifier
+                            .weight(1.05f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(14.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (cameraEnabled && hasPermission) {
+                            AndroidView(
+                                factory = { viewContext ->
+                                    PreviewView(viewContext).apply {
+                                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                                        previewView = this
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            Text(
+                                "Camera preview unavailable.\nCheck camera permission and tracking state.",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
                     }
-                    TextButton(onClick = {
-                        enrollmentBusy = false
-                        onEnrollmentDialogClose()
-                    }) { Text("Close") }
+
+                    // Right: status, sample previews, and actions
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        verticalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                "Recognize me at the desk",
+                                style = MaterialTheme.typography.titleLarge,
+                            )
+                            Text(
+                                when {
+                                    pendingEnrollment.isNotEmpty() && isEnrolled -> "Check these samples. Add them as a new variant (e.g. different glasses or lighting), replace all saved variants, or retake."
+                                    pendingEnrollment.isNotEmpty() -> "Check these samples. If they look clear, save them as your on-device face template. Otherwise retake them."
+                                    enrollmentBusy -> "Capturing $enrollmentCount of $ENROLLMENT_SAMPLES samples. Look toward the phone and your usual monitor positions."
+                                    isEnrolled -> "$variantCount saved ${if (variantCount == 1) "variant" else "variants"} on this phone. Add a variant for different glasses, lighting, or angles."
+                                    else -> "Adjust the phone until your face is clear in the preview, then capture samples from your usual desk position."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            if (samplePreviews.isNotEmpty()) {
+                                Text(
+                                    "Temporary sample previews · not saved",
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    samplePreviews.forEachIndexed { index, bitmap ->
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Image(
+                                                bitmap = bitmap.asImageBitmap(),
+                                                contentDescription = "Enrollment sample ${index + 1}",
+                                                modifier = Modifier
+                                                    .size(44.dp)
+                                                    .clip(RoundedCornerShape(6.dp)),
+                                            )
+                                            Text(
+                                                "${index + 1}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            enrollmentError?.let {
+                                Text(
+                                    "Setup issue: $it",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (pendingEnrollment.isNotEmpty()) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {
+                                            try {
+                                                variantCount = FaceIdentityRecognizer(context).use {
+                                                    it.enroll(pendingEnrollment, append = isEnrolled)
+                                                    it.variantCount()
+                                                }
+                                                enrollmentError = null
+                                                closeEnrollment()
+                                            } catch (error: Exception) {
+                                                enrollmentError = error.message ?: "Could not save these samples"
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    ) { Text(if (isEnrolled) "Add variant" else "Use samples") }
+                                    OutlinedButton(
+                                        onClick = {
+                                            pendingEnrollment = emptyList()
+                                            samplePreviews = emptyList()
+                                            enrollmentCount = 0
+                                            enrollmentError = null
+                                            enrollmentBusy = true
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    ) { Text("Retake") }
+                                }
+                                if (isEnrolled) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            try {
+                                                variantCount = FaceIdentityRecognizer(context).use {
+                                                    it.enroll(pendingEnrollment, append = false)
+                                                    it.variantCount()
+                                                }
+                                                enrollmentError = null
+                                                closeEnrollment()
+                                            } catch (error: Exception) {
+                                                enrollmentError = error.message ?: "Could not replace saved templates"
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) { Text("Replace all variants") }
+                                }
+                            } else {
+                                Button(
+                                    enabled = cameraEnabled && hasPermission && !enrollmentBusy,
+                                    onClick = {
+                                        enrollmentError = null
+                                        enrollmentCount = 0
+                                        samplePreviews = emptyList()
+                                        pendingEnrollment = emptyList()
+                                        enrollmentBusy = true
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        when {
+                                            enrollmentBusy -> "Capturing…"
+                                            isEnrolled -> "Add variant"
+                                            else -> "Capture samples"
+                                        },
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                if (isEnrolled && !enrollmentBusy && pendingEnrollment.isEmpty()) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            FaceIdentityRecognizer(context).use { it.clearEnrollment() }
+                                            variantCount = 0
+                                            enrollmentError = null
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    ) { Text("Forget all") }
+                                }
+                                TextButton(
+                                    onClick = closeEnrollment,
+                                    modifier = Modifier.weight(1f),
+                                ) { Text("Close") }
+                            }
+                        }
+                    }
                 }
-            },
-        )
+            }
+        }
     }
 }
 

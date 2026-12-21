@@ -752,14 +752,14 @@ class TestRelayAckAndDaemonCommands(unittest.TestCase):
             await client._flush_pending_dismissals()
             # Duplicate status is not resent
             await client.send_status("at_desk")
-            await client.send_status("in_call")
+            await client.send_status("in_call", "In a call")
 
             self.assertEqual(
                 sent,
                 [
-                    {"type": "status", "status": "at_desk"},
+                    {"type": "status", "status": "at_desk", "activity": ""},
                     {"type": "dismiss", "id": "alert-abc"},
-                    {"type": "status", "status": "in_call"},
+                    {"type": "status", "status": "in_call", "activity": "In a call"},
                 ],
             )
             self.assertEqual(len(client._pending_dismissals), 0)

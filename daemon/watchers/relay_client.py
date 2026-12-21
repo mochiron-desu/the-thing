@@ -87,7 +87,7 @@ class CloudflareRelayClient:
         self._ws: Optional[Any] = None
         self._send_lock = asyncio.Lock()
         self._current_status: Optional[str] = None
-        self._last_sent_status: Optional[str] = None
+        self._last_sent_status: Optional[tuple[str, str]] = None
         self._pending_dismissals: Deque[str] = deque(maxlen=32)
 
     @property
@@ -134,13 +134,14 @@ class CloudflareRelayClient:
             self._pending_dismissals.append(delivery_id)
         await self._flush_pending_dismissals()
 
-    async def send_status(self, status: str) -> None:
+    async def send_status(self, status: str, activity: str = "") -> None:
         self._current_status = status
-        if self._ws is None or status == self._last_sent_status:
+        state = (status, activity)
+        if self._ws is None or state == self._last_sent_status:
             return
         try:
-            await self._send_json(self._ws, {"type": "status", "status": status})
-            self._last_sent_status = status
+            await self._send_json(self._ws, {"type": "status", "status": status, "activity": activity})
+            self._last_sent_status = state
         except Exception as exc:
             log.warning("Failed to send status %s: %s", status, exc)
 

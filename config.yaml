@@ -117,6 +117,12 @@ recap:
   enabled: true
   ttl_sec: 14.0
 
+presence:
+  away_after_sec: 90.0
+  unknown_after_sec: 35.0
+  session_gap_sec: 900.0
+  retention_days: 90
+
 web_trigger:
   enabled: true
   host: "127.0.0.1"

@@ -151,6 +151,7 @@ class TheThingDaemon:
             path=Path(str(presence_cfg.get("state_path", "~/.local/state/the-thing/recognized-presence.jsonl"))),
             away_after_sec=float(presence_cfg.get("away_after_sec", 90.0)),
             unknown_after_sec=float(presence_cfg.get("unknown_after_sec", 35.0)),
+            session_gap_sec=float(presence_cfg.get("session_gap_sec", 900.0)),
             retention_days=int(presence_cfg.get("retention_days", 90)),
         )
         self.last_payload_json: str = ""
@@ -182,6 +183,7 @@ class TheThingDaemon:
         presence_cfg = self.cfg.data.get("presence", {})
         self.presence.away_after_sec = max(15.0, float(presence_cfg.get("away_after_sec", 90.0)))
         self.presence.unknown_after_sec = max(15.0, float(presence_cfg.get("unknown_after_sec", 35.0)))
+        self.presence.session_gap_sec = max(0.0, float(presence_cfg.get("session_gap_sec", 900.0)))
         self.presence.retention_days = max(7, int(presence_cfg.get("retention_days", 90)))
 
     async def handle_client(self, ws: ServerConnection) -> None:
@@ -239,6 +241,7 @@ class TheThingDaemon:
                 self._mobile_face_hits += 1
                 previous_presence = self.presence.state
                 self.presence.recognized(now)
+                self.recap.dismiss()
                 if not was_active:
                     log.info("Face presence lease started (hits=%d)", self._mobile_face_hits)
                 if previous_presence != "present":
@@ -481,7 +484,19 @@ class TheThingDaemon:
                 presence = "away"
             else:
                 presence = "at_desk"
-            await self.relay_client.send_status(presence)
+            if presence == "locked":
+                activity = "Laptop locked"
+            elif presence == "in_call":
+                activity = "In a call"
+            elif presence == "away":
+                activity = "Away"
+            elif agy.state == "approval_needed":
+                activity = "Waiting for approval"
+            elif agy.state == "working":
+                activity = "Coding" if agy.phase in ("coding", "editing") else "Working"
+            else:
+                activity = "At desk"
+            await self.relay_client.send_status(presence, activity)
 
             payload = self.resolver.build_payload(
                 self.cfg,

@@ -16,7 +16,14 @@ internal class FaceIdentityRecognizer(context: Context) : AutoCloseable {
     private val templateFile = File(appContext.noBackupFilesDir, TEMPLATE_FILE)
     private var interpreter: Interpreter? = null
 
-    fun isEnrolled(): Boolean = templateFile.isFile && templateFile.length() == EMBEDDING_SIZE * 4L
+    fun variantCount(): Int {
+        if (!templateFile.isFile) return 0
+        val length = templateFile.length()
+        if (length <= 0L || length % VARIANT_BYTES != 0L) return 0
+        return (length / VARIANT_BYTES).toInt()
+    }
+
+    fun isEnrolled(): Boolean = variantCount() > 0
 
     fun embed(face: Bitmap): FloatArray {
         val model = interpreter ?: loadInterpreter().also { interpreter = it }
@@ -40,7 +47,7 @@ internal class FaceIdentityRecognizer(context: Context) : AutoCloseable {
         }
     }
 
-    fun enroll(samples: List<FloatArray>) {
+    fun enroll(samples: List<FloatArray>, append: Boolean = false) {
         require(samples.isNotEmpty())
         val average = FloatArray(EMBEDDING_SIZE)
         samples.forEach { sample ->
@@ -48,9 +55,13 @@ internal class FaceIdentityRecognizer(context: Context) : AutoCloseable {
             for (i in average.indices) average[i] += sample[i] / samples.size
         }
         val normalized = normalize(average)
-        val bytes = ByteBuffer.allocate(EMBEDDING_SIZE * 4).order(ByteOrder.LITTLE_ENDIAN)
+        val bytes = ByteBuffer.allocate(VARIANT_BYTES).order(ByteOrder.LITTLE_ENDIAN)
         for (value in normalized) bytes.putFloat(value)
-        templateFile.writeBytes(bytes.array())
+        if (append && isEnrolled()) {
+            templateFile.appendBytes(bytes.array())
+        } else {
+            templateFile.writeBytes(bytes.array())
+        }
     }
 
     fun clearEnrollment() {
@@ -58,11 +69,16 @@ internal class FaceIdentityRecognizer(context: Context) : AutoCloseable {
     }
 
     fun similarity(embedding: FloatArray): Float? {
-        if (!isEnrolled() || embedding.size != EMBEDDING_SIZE) return null
+        val count = variantCount()
+        if (count == 0 || embedding.size != EMBEDDING_SIZE) return null
         val bytes = ByteBuffer.wrap(templateFile.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
-        var dot = 0f
-        for (value in embedding) dot += value * bytes.float
-        return dot
+        var best = Float.NEGATIVE_INFINITY
+        for (v in 0 until count) {
+            var dot = 0f
+            for (value in embedding) dot += value * bytes.float
+            if (dot > best) best = dot
+        }
+        return best
     }
 
     override fun close() {
@@ -105,6 +121,7 @@ internal class FaceIdentityRecognizer(context: Context) : AutoCloseable {
 
     companion object {
         const val EMBEDDING_SIZE = 256
+        private const val VARIANT_BYTES = EMBEDDING_SIZE * 4
         private const val INPUT_SIZE = 128
         private const val TEMPLATE_FILE = "desk_face_template.bin"
         private const val MODEL_FILE = "intel0095_float32.tflite"

@@ -21,12 +21,14 @@ class RecognizedPresenceTracker:
         path: Path,
         away_after_sec: float = 90.0,
         unknown_after_sec: float = 35.0,
+        session_gap_sec: float = 900.0,
         retention_days: int = 90,
         now: Optional[float] = None,
     ) -> None:
         self.path = path.expanduser()
         self.away_after_sec = max(15.0, float(away_after_sec))
         self.unknown_after_sec = max(15.0, float(unknown_after_sec))
+        self.session_gap_sec = max(0.0, float(session_gap_sec))
         self.retention_days = max(7, int(retention_days))
         self.events: List[Dict[str, Any]] = self._load_events()
         self.state = "unknown"
@@ -91,7 +93,7 @@ class RecognizedPresenceTracker:
         ts = time.time() if now is None else now
         day_start = datetime.fromtimestamp(ts).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         day_end = (datetime.fromtimestamp(ts).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
-        sessions: List[tuple[float, float]] = []
+        sessions: List[tuple[float, float, bool]] = []
         open_start: Optional[float] = None
         first_seen: Optional[float] = None
         last_seen: Optional[float] = None
@@ -112,23 +114,39 @@ class RecognizedPresenceTracker:
                 last_seen = float(event.get("last_seen_ts") or event_ts)
             elif open_start is not None:
                 end_ts = float(event.get("last_seen_ts") or event_ts)
-                sessions.append((open_start, max(open_start, end_ts)))
+                sessions.append((open_start, max(open_start, end_ts), state != "paused"))
                 open_start = None
 
         if self.state == "present" and open_start is not None:
             last_seen = self.last_seen_ts or last_seen
-            sessions.append((open_start, max(open_start, last_seen or open_start)))
+            sessions.append((open_start, max(open_start, last_seen or open_start), False))
         elif open_start is not None:
-            sessions.append((open_start, max(open_start, last_seen or open_start)))
+            sessions.append((open_start, max(open_start, last_seen or open_start), False))
+
+        merged_sessions: List[tuple[float, float, bool]] = []
+        for start, end, can_continue in sessions:
+            if (
+                merged_sessions
+                and merged_sessions[-1][2]
+                and start - merged_sessions[-1][1] <= self.session_gap_sec
+            ):
+                previous_start, previous_end, _ = merged_sessions[-1]
+                merged_sessions[-1] = (previous_start, max(previous_end, end), can_continue)
+            else:
+                merged_sessions.append((start, end, can_continue))
 
         today_sessions = 0
         today_seconds = 0.0
-        for start, end in sessions:
+        for start, end, _ in sessions:
+            clipped_start = max(start, day_start)
+            clipped_end = min(end, day_end, ts)
+            if clipped_end >= clipped_start and clipped_start < day_end and start < day_end:
+                today_seconds += max(0.0, clipped_end - clipped_start)
+        for start, end, _ in merged_sessions:
             clipped_start = max(start, day_start)
             clipped_end = min(end, day_end, ts)
             if clipped_end >= clipped_start and clipped_start < day_end and start < day_end:
                 today_sessions += 1
-                today_seconds += max(0.0, clipped_end - clipped_start)
 
         return {
             "state": self.state,

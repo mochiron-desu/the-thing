@@ -251,6 +251,11 @@
     }
     .feedback.ok { color: #4ade80; }
     .feedback.err { color: #fca5a5; }
+    body.is-s { --bg: #1a101a; --card: #211621; --border: #493044; --text: #fff4fb; --muted: #c5a9bc; --green: #72d6a2; --amber: #e9bd72; background: radial-gradient(circle at top, #39233a 0%, var(--bg) 72%); }
+    body.is-s .alert-btn { border-color: #e8a1c6; background: linear-gradient(180deg, #d987b1 0%, #a95d89 100%); box-shadow: 0 8px 22px rgba(217, 135, 177, 0.22); }
+    body.is-s .led-preview { color: #f1a2c6; border-color: #604255; text-shadow: 0 0 10px rgba(241, 162, 198, 0.28); }
+    body.is-s .led-preview.alert { color: #f1a2c6; border-color: #80536d; text-shadow: 0 0 10px rgba(241, 162, 198, 0.35); }
+    .activity-line { margin: -7px 2px 14px; color: var(--muted); font-size: 12px; line-height: 1.4; }
 
     .install-banner {
       display: flex;
@@ -357,6 +362,7 @@
         <span id="ackLine" class="ack-line"></span>
       </div>
 
+      <div id="activityLine" class="activity-line hidden" aria-live="polite"></div>
       <div id="ledPreview" class="led-preview">ALERT!</div>
 
       <button id="alertBtn" class="alert-btn" type="button">Send Alert</button>
@@ -404,6 +410,7 @@
       const aliasText = document.getElementById("aliasText");
       const presenceDot = document.getElementById("presenceDot");
       const presenceLabel = document.getElementById("presenceLabel");
+      const activityLine = document.getElementById("activityLine");
       const ackLine = document.getElementById("ackLine");
       const healthDot = document.getElementById("healthDot");
       const healthLabel = document.getElementById("healthLabel");
@@ -449,7 +456,8 @@
         at_desk: { text: "At desk", dot: "ok" },
         in_call: { text: "In a call", dot: "wait" },
         away: { text: "Away", dot: "wait" },
-        locked: { text: "Laptop locked", dot: "" }
+        locked: { text: "Laptop locked", dot: "" },
+        unknown: { text: "Unknown", dot: "" }
       };
 
       function formatTime(ms) {
@@ -495,8 +503,17 @@
             presenceLabel.textContent = info.text;
           } else {
             presenceDot.className = "dot";
-            presenceLabel.textContent = data.daemonConnected ? "Online" : "Offline";
+            presenceLabel.textContent = data.daemonConnected
+              ? ((alias === "S" || alias === "MASTER") ? "Unknown" : "Online")
+              : "Offline";
           }
+
+          const canSeeActivity = alias === "S" || alias === "MASTER";
+          const activity = canSeeActivity && data.daemonConnected && typeof data.activity === "string"
+            ? data.activity.trim()
+            : "";
+          activityLine.textContent = activity ? "Currently: " + activity : "";
+          activityLine.classList.toggle("hidden", !activity);
 
           const last = data.lastAlert;
           if (!last) {
@@ -541,6 +558,9 @@
       function showUnlocked(userAlias) {
         if (!armSessionTimer()) return;
         alias = userAlias;
+        document.body.classList.toggle("is-s", userAlias === "S");
+        alertBtn.textContent = userAlias === "S" ? "Nudge" : "Send Alert";
+        setFeedback("", "");
         aliasText.textContent = "Signed in as " + userAlias;
         authGate.classList.add("hidden");
         controlView.classList.remove("hidden");
@@ -561,6 +581,9 @@
         passInput.value = "";
         presenceDot.className = "dot";
         presenceLabel.textContent = "Checking status...";
+        activityLine.textContent = "";
+        activityLine.classList.add("hidden");
+        document.body.classList.remove("is-s");
         ackLine.textContent = "";
         ackLine.className = "ack-line";
         controlView.classList.add("hidden");
@@ -589,7 +612,7 @@
           }
           localStorage.removeItem(COOLDOWN_KEY);
           setButtonsDisabled(false);
-          alertBtn.textContent = "Send Alert";
+          alertBtn.textContent = alias === "S" ? "Nudge" : "Send Alert";
           return;
         }
         const secs = Math.ceil(remMs / 1000);

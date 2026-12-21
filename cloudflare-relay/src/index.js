@@ -367,9 +367,13 @@ export class AlertRelay extends DurableObject {
         return jsonResponse({ error: "session_expired" }, 401);
       }
       const alias = sess.alias;
+      const canSeeDeskStatus = alias === "S" || alias === "MASTER";
       const stateRow = this.sql
         .exec("SELECT value, updated_at FROM daemon_state WHERE key = 'status'")
         .toArray()[0];
+      const activityRow = canSeeDeskStatus
+        ? this.sql.exec("SELECT value FROM daemon_state WHERE key = 'activity'").toArray()[0]
+        : null;
 
       const lastAlertRow = alias
         ? this.sql
@@ -388,8 +392,9 @@ export class AlertRelay extends DurableObject {
         ok: true,
         expiresAt: sess.expiresAt,
         daemonConnected: this.ctx.getWebSockets().length > 0,
-        status: stateRow ? stateRow.value : null,
-        statusUpdatedAt: stateRow ? Number(stateRow.updated_at) : null,
+        status: canSeeDeskStatus && stateRow ? stateRow.value : null,
+        statusUpdatedAt: canSeeDeskStatus && stateRow ? Number(stateRow.updated_at) : null,
+        activity: activityRow ? activityRow.value : null,
         lastAlert: lastAlertRow
           ? {
               id: lastAlertRow.id,
@@ -593,6 +598,16 @@ export class AlertRelay extends DurableObject {
              value = excluded.value,
              updated_at = excluded.updated_at`,
           data.status,
+          Date.now()
+        );
+        const activity = typeof data.activity === "string" ? data.activity.slice(0, 48) : "";
+        this.sql.exec(
+          `INSERT INTO daemon_state (key, value, updated_at)
+           VALUES ('activity', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value = excluded.value,
+             updated_at = excluded.updated_at`,
+          activity,
           Date.now()
         );
       }
