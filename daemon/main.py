@@ -380,7 +380,7 @@ class TheThingDaemon:
                 presence = "locked"
             elif self.snap.mic_active:
                 presence = "in_call"
-            elif self.snap.user_idle:
+            elif self.snap.user_idle and agy.state != "working":
                 presence = "away"
             else:
                 presence = "at_desk"

@@ -47,7 +47,7 @@ notifications:
 
 media:
   enabled: true
-  detect_raw_audio: true
+  detect_raw_audio: false
 
 system:
   enabled: true
