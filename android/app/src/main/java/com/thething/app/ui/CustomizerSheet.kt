@@ -26,12 +26,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -45,6 +47,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.thething.app.model.ThingCustomization
+import com.thething.app.model.PresenceInfo
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -52,6 +58,9 @@ fun CustomizerSheet(
     customization: ThingCustomization,
     onUpdate: (ThingCustomization) -> Unit,
     onDismiss: () -> Unit,
+    onFaceSetup: () -> Unit,
+    presence: PresenceInfo,
+    onClearPresenceHistory: () -> Unit,
 ) {
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -86,6 +95,9 @@ fun CustomizerSheet(
                     customization = customization,
                     onUpdate = onUpdate,
                     onDismiss = onDismiss,
+                    onFaceSetup = onFaceSetup,
+                    presence = presence,
+                    onClearPresenceHistory = onClearPresenceHistory,
                 )
             }
         }
@@ -103,6 +115,9 @@ fun CustomizerSheet(
                     customization = customization,
                     onUpdate = onUpdate,
                     onDismiss = null,
+                    onFaceSetup = onFaceSetup,
+                    presence = presence,
+                    onClearPresenceHistory = onClearPresenceHistory,
                 )
             }
         }
@@ -114,6 +129,9 @@ private fun CustomizerContent(
     customization: ThingCustomization,
     onUpdate: (ThingCustomization) -> Unit,
     onDismiss: (() -> Unit)?,
+    onFaceSetup: () -> Unit,
+    presence: PresenceInfo,
+    onClearPresenceHistory: () -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -139,6 +157,35 @@ private fun CustomizerContent(
                     Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFF94A3B8))
                 }
             }
+        }
+
+        SectionLabel("Face recognition")
+        Text(
+            text = when (presence.state) {
+                "present" -> "PRESENT · recognized at ${presence.today.lastSeenTs?.let(::formatPresenceTime) ?: "recently"}"
+                "away" -> "AWAY · camera is active, but you haven't been recognized recently"
+                "paused" -> "PAUSED · tracking is off"
+                else -> if (presence.reason == "camera_unavailable") "UNKNOWN · camera unavailable" else "UNKNOWN · camera not reporting"
+            },
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 10.sp,
+            color = Color(0xFFCBD5E1),
+        )
+        Text(
+            presenceSummary(presence),
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            color = Color(0xFF94A3B8),
+        )
+        Button(onClick = onFaceSetup, modifier = Modifier.fillMaxWidth()) {
+            Text("Manage face recognition", fontFamily = FontFamily.Monospace)
+        }
+        ToggleRow("Track recognized presence", customization.faceTrackingEnabled) {
+            onUpdate(customization.copy(faceTrackingEnabled = it))
+        }
+        TextButton(onClick = onClearPresenceHistory, modifier = Modifier.fillMaxWidth()) {
+            Text("Clear recognized presence history", fontFamily = FontFamily.Monospace)
         }
 
         // Palette Picker
@@ -261,6 +308,20 @@ private fun CustomizerContent(
 
         Spacer(Modifier.height(8.dp))
     }
+}
+
+private fun formatPresenceTime(ts: Double): String =
+    SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date((ts * 1000).toLong()))
+
+private fun presenceSummary(presence: PresenceInfo): String {
+    val today = presence.today
+    val firstSeen = today.firstSeenTs ?: return "No recognized presence recorded today. Camera frames are not saved."
+    val duration = if (today.recognizedMinutes >= 60) {
+        "${today.recognizedMinutes / 60}h ${today.recognizedMinutes % 60}m"
+    } else "${today.recognizedMinutes}m"
+    val sessionLabel = if (today.sessions == 1) "stretch" else "stretches"
+    val gaps = if (today.hasUnknownGaps) " Some intervals were not observed." else ""
+    return "I first noticed you at ${formatPresenceTime(firstSeen)}. ${today.sessions} recognized $sessionLabel, roughly $duration.$gaps"
 }
 
 @Composable

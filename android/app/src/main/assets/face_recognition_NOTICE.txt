@@ -1,0 +1,13 @@
+Face embedding model attribution
+
+Model: intel0095_float32.tflite
+Source: Intel face-reidentification-retail-0095, Open Model Zoo release 2023.0,
+converted for TensorFlow Lite by hugocornellier/face_detection_tflite.
+Source release: https://github.com/hugocornellier/face_detection_tflite/releases/tag/models-v2
+SHA-256: 0dd1addf3b165e61b1f1a1a957eeeaf1b9ce0c33472d48faa52b92a4fc9a83a0
+Model weights and conversion code are licensed under Apache License 2.0.
+License text: https://www.apache.org/licenses/LICENSE-2.0
+
+The model is downloaded on first enrollment, verified against the SHA-256 above,
+and kept in the app's private no-backup directory. Face embeddings are also kept
+there. Camera frames are processed on-device and are not stored.

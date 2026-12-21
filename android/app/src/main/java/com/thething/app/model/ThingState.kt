@@ -22,6 +22,7 @@ data class ThingState(
     val connector: ConnectorInfo = ConnectorInfo(),
     val hydration: HydrationInfo = HydrationInfo(),
     val recap: RecapInfo = RecapInfo(),
+    val presence: PresenceInfo = PresenceInfo(),
     @SerialName("led_board") val ledBoard: LedBoardInfo = LedBoardInfo(),
     val senses: SensesInfo = SensesInfo(),
 )
@@ -75,6 +76,25 @@ data class RecapItem(
     val label: String = "",
     val count: Int = 1,
     val ts: Double = 0.0,
+)
+
+@Serializable
+data class PresenceInfo(
+    val state: String = "unknown",
+    val reason: String = "unavailable",
+    @SerialName("state_since_ts") val stateSinceTs: Double = 0.0,
+    @SerialName("last_seen_ts") val lastSeenTs: Double? = null,
+    @SerialName("camera_active") val cameraActive: Boolean = false,
+    val today: PresenceDayInfo = PresenceDayInfo(),
+)
+
+@Serializable
+data class PresenceDayInfo(
+    @SerialName("first_seen_ts") val firstSeenTs: Double? = null,
+    @SerialName("last_seen_ts") val lastSeenTs: Double? = null,
+    val sessions: Int = 0,
+    @SerialName("recognized_minutes") val recognizedMinutes: Int = 0,
+    @SerialName("has_unknown_gaps") val hasUnknownGaps: Boolean = true,
 )
 
 @Serializable
@@ -258,5 +278,6 @@ data class ThingCustomization(
     val soundAlerts: Boolean = true,
     val filmGrain: Boolean = false,
     val ambientSounds: Boolean = false,
+    val faceTrackingEnabled: Boolean = true,
     val previewState: String? = null, // null = live from laptop
 )

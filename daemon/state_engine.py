@@ -43,6 +43,7 @@ class LayeredStateResolver:
         recap: Optional[Dict[str, Any]] = None,
         notif_history: Optional[List[Dict[str, Any]]] = None,
         led_board: Optional[Dict[str, Any]] = None,
+        presence: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         now = time.time()
         high_cpu = float(cfg.data["system"].get("high_cpu_threshold", 80.0))
@@ -88,7 +89,9 @@ class LayeredStateResolver:
                 mood = f"CPU sweating at {snap.cpu_percent:.0f}%"
         else:
             primary = "idle"
-            if snap.user_idle:
+            if snap.face_present:
+                mood = "At the Desk"
+            elif snap.user_idle:
                 mood = "Taking a breather"
             elif snap.window_category == "ide":
                 mood = "Deep in the code"
@@ -114,6 +117,8 @@ class LayeredStateResolver:
             candidate_base = "testing"
         elif agy.state == "working":
             candidate_base = "coding"
+        elif snap.face_present:
+            candidate_base = "idle"
         elif snap.window_category == "ide" and not snap.user_idle:
             candidate_base = "coding"
         elif snap.window_category == "terminal" and not snap.user_idle:
@@ -336,6 +341,20 @@ class LayeredStateResolver:
                 "away_sec": 0,
                 "summary": None,
                 "items": [],
+            },
+            "presence": presence or {
+                "state": "unknown",
+                "reason": "unavailable",
+                "state_since_ts": now,
+                "last_seen_ts": None,
+                "camera_active": False,
+                "today": {
+                    "first_seen_ts": None,
+                    "last_seen_ts": None,
+                    "sessions": 0,
+                    "recognized_minutes": 0,
+                    "has_unknown_gaps": True,
+                },
             },
             "led_board": led_board
             or {

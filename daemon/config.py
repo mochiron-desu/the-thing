@@ -101,6 +101,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "enabled": True,
         "ttl_sec": 14.0,
     },
+    "presence": {
+        "away_after_sec": 90.0,
+        "unknown_after_sec": 35.0,
+        "retention_days": 90,
+        "state_path": "~/.local/state/the-thing/recognized-presence.jsonl",
+    },
     "web_trigger": {
         "enabled": True,
         "host": "127.0.0.1",

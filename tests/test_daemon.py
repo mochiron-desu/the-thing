@@ -779,6 +779,45 @@ class TestRelayAckAndDaemonCommands(unittest.TestCase):
         asyncio.run(run_cmd())
         self.assertIn("deliv-xyz", daemon.relay_client._pending_dismissals)
 
+    def test_mobile_face_presence_lease_only_extends_while_unlocked(self) -> None:
+        from daemon.main import TheThingDaemon
+
+        root = Path(__file__).resolve().parent.parent
+        daemon = TheThingDaemon(root / "config.yaml")
+        daemon.snap.screen_locked = False
+        daemon.snap.system_suspending = False
+
+        async def run_cmd() -> None:
+            await daemon._handle_command(None, '{"cmd":"face_presence","present":true}')  # type: ignore[arg-type]
+
+        before = time.time()
+        asyncio.run(run_cmd())
+        self.assertGreaterEqual(daemon._mobile_face_until, before + 7.9)
+        self.assertLessEqual(daemon._mobile_face_until, time.time() + 8.0)
+
+        daemon._mobile_face_until = 0.0
+        daemon.snap.screen_locked = True
+        asyncio.run(run_cmd())
+        self.assertEqual(daemon._mobile_face_until, 0.0)
+
+    def test_face_present_keeps_idle_at_the_desk(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        cfg = ConfigStore(root / "config.yaml")
+        resolver = LayeredStateResolver()
+        bus = EventBus()
+        snap = TelemetrySnapshot(window_category="ide", user_idle=False, face_present=True)
+        payload = resolver.build_payload(
+            cfg=cfg,
+            agy=AntigravityStatus(),
+            media=MediaStatus(),
+            notif=None,
+            snap=snap,
+            bus=bus,
+        )
+        self.assertEqual(payload["primary_state"], "idle")
+        self.assertEqual(payload["mood_text"], "At the Desk")
+        self.assertEqual(payload["layers"]["base"], "idle")
+
     def test_antigravity_watcher_phases_and_cross_dir_lookup(self) -> None:
         import json
         import os

@@ -67,6 +67,7 @@ class TelemetrySnapshot:
     # GNOME / Session
     screen_locked: bool = False
     user_idle: bool = False
+    face_present: bool = False
     active_app: Optional[str] = None
     window_category: str = "other"  # ide | terminal | browser | comms | media | other
     workspace_idx: int = 0

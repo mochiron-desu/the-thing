@@ -40,6 +40,7 @@ class MainActivity : ComponentActivity() {
             oledShift = prefs.getBoolean("oledShift", true),
             showVitals = prefs.getBoolean("showVitals", true),
             soundAlerts = prefs.getBoolean("soundAlerts", true),
+            faceTrackingEnabled = prefs.getBoolean("faceTrackingEnabled", true),
         )
 
         socketClient.start()
@@ -83,6 +84,7 @@ class MainActivity : ComponentActivity() {
                         .putBoolean("oledShift", updated.oledShift)
                         .putBoolean("showVitals", updated.showVitals)
                         .putBoolean("soundAlerts", updated.soundAlerts)
+                        .putBoolean("faceTrackingEnabled", updated.faceTrackingEnabled)
                         .apply()
                 },
                 onSendCommand = { json -> socketClient.sendJson(json) },

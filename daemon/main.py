@@ -16,6 +16,7 @@ from daemon.adb_bridge import AdbBridge
 from daemon.background import BackgroundActivityTracker
 from daemon.config import ConfigStore
 from daemon.events import CapabilityRegistry, EventBus, NormalizedEvent
+from daemon.presence import RecognizedPresenceTracker
 from daemon.recap import AwayRecapTracker
 from daemon.state_engine import LayeredStateResolver
 from daemon.telemetry import TelemetrySnapshot
@@ -142,6 +143,16 @@ class TheThingDaemon:
         )
 
         self.clients: Set[ServerConnection] = set()
+        self._mobile_face_until = 0.0
+        self._mobile_face_last_ts = 0.0
+        self._mobile_face_hits = 0
+        presence_cfg = self.cfg.data.get("presence", {})
+        self.presence = RecognizedPresenceTracker(
+            path=Path(str(presence_cfg.get("state_path", "~/.local/state/the-thing/recognized-presence.jsonl"))),
+            away_after_sec=float(presence_cfg.get("away_after_sec", 90.0)),
+            unknown_after_sec=float(presence_cfg.get("unknown_after_sec", 35.0)),
+            retention_days=int(presence_cfg.get("retention_days", 90)),
+        )
         self.last_payload_json: str = ""
         self._last_sent_fingerprint: str = ""
         self._last_sent_ts: float = 0.0
@@ -168,6 +179,10 @@ class TheThingDaemon:
         self.hydration.reminder_ttl_sec = float(hyd_cfg.get("reminder_ttl_sec", 90.0))
         recap_cfg = self.cfg.data.get("recap", {})
         self.recap.ttl_sec = float(recap_cfg.get("ttl_sec", 14.0))
+        presence_cfg = self.cfg.data.get("presence", {})
+        self.presence.away_after_sec = max(15.0, float(presence_cfg.get("away_after_sec", 90.0)))
+        self.presence.unknown_after_sec = max(15.0, float(presence_cfg.get("unknown_after_sec", 35.0)))
+        self.presence.retention_days = max(7, int(presence_cfg.get("retention_days", 90)))
 
     async def handle_client(self, ws: ServerConnection) -> None:
         self.clients.add(ws)
@@ -203,17 +218,58 @@ class TheThingDaemon:
             self.hydration.trigger_now()
         elif cmd == "dismiss_recap":
             self.recap.dismiss()
+        elif cmd == "clear_presence_history":
+            self.presence.clear_history()
+            log.info("Recognized presence history cleared from phone request")
         elif cmd == "dismiss_led_alert":
             delivery_id = self.web_trigger.dismiss_alert()
             if delivery_id:
                 await self.relay_client.send_dismiss(delivery_id)
+        elif cmd == "face_presence" and msg.get("present") is True:
+            # Presence only extends while the laptop session is unlocked.
+            if (
+                not self.snap.screen_locked
+                and not self.snap.system_suspending
+                and self.presence.state != "paused"
+            ):
+                now = time.time()
+                was_active = now < self._mobile_face_until
+                self._mobile_face_until = now + 8.0
+                self._mobile_face_last_ts = now
+                self._mobile_face_hits += 1
+                previous_presence = self.presence.state
+                self.presence.recognized(now)
+                if not was_active:
+                    log.info("Face presence lease started (hits=%d)", self._mobile_face_hits)
+                if previous_presence != "present":
+                    log.info("Recognized presence state: present")
+        elif cmd == "presence_tracking":
+            camera_state = str(msg.get("state", "unknown")).strip().lower()
+            if camera_state in ("active", "paused", "unavailable"):
+                previous_presence = self.presence.state
+                self.presence.tracking_status(camera_state)
+                if previous_presence != self.presence.state:
+                    log.info("Recognized presence state: %s (%s)", self.presence.state, self.presence.reason)
         elif cmd == "diagnostics":
+            now = time.time()
             await ws.send(
                 json.dumps(
                     {
                         "type": "diagnostics",
                         "diagnostics": self.caps.diagnostics(),
                         "recent_events": self.bus.recent(15),
+                        "face_presence": {
+                            "active": (
+                                not self.snap.screen_locked
+                                and not self.snap.system_suspending
+                                and now < self._mobile_face_until
+                            ),
+                            "screen_locked": bool(self.snap.screen_locked),
+                            "lease_remaining_sec": round(max(0.0, self._mobile_face_until - now), 2),
+                            "last_seen_ts": round(self._mobile_face_last_ts, 3) if self._mobile_face_last_ts else None,
+                            "hits": self._mobile_face_hits,
+                        },
+                        "recognized_presence": self.presence.snapshot(now),
                     }
                 )
             )
@@ -268,6 +324,7 @@ class TheThingDaemon:
             "conn": conn,
             "hyd": p["hydration"],
             "recap": p["recap"],
+            "presence": p.get("presence", {}),
             "led": p["led_board"],
             "senses": {
                 "wind_bucket": (
@@ -326,7 +383,15 @@ class TheThingDaemon:
                 self.snap.screen_locked = bool(self.gnome.screen_locked or self.power.session_locked)
             else:
                 self.snap.screen_locked = False
+            if self.snap.screen_locked or self.snap.system_suspending:
+                self._mobile_face_until = 0.0
             self.dev_hooks.apply_to(self.snap)
+            self.snap.face_present = bool(
+                not self.snap.screen_locked and not self.snap.system_suspending and now < self._mobile_face_until
+            )
+            recognized_presence = self.presence.poll(now)
+            if self.snap.face_present:
+                self.snap.user_idle = False
 
             agy_cfg = self.cfg.data.get("antigravity", {})
             if agy_cfg.get("enabled", True):
@@ -434,6 +499,7 @@ class TheThingDaemon:
                 recap=recap,
                 notif_history=self.notifs.recent_history(),
                 led_board=led_board,
+                presence=recognized_presence,
             )
 
             if self._sim_override and time.time() < self._sim_until:

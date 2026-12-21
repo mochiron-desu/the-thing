@@ -113,6 +113,17 @@ fun ThingScreen(
     onSleepDimChanged: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
+    var showFaceEnrollment by remember { mutableStateOf(false) }
+    FacePresenceCamera(
+        enabled = connection == ConnectionStatus.CONNECTED && !state.system.screenLocked && customization.previewState == null,
+        trackingPaused = !customization.faceTrackingEnabled,
+        enrollmentDialogOpen = showFaceEnrollment,
+        onEnrollmentDialogClose = { showFaceEnrollment = false },
+        onFaceRecognized = { onSendCommand("""{"cmd":"face_presence","present":true}""") },
+        onTrackingState = { cameraState ->
+            onSendCommand("""{"cmd":"presence_tracking","state":"$cameraState"}""")
+        },
+    )
     var showCustomizer by remember { mutableStateOf(false) }
     var activeInspector by remember { mutableStateOf<InspectorKind?>(null) }
     var cachedRecap by remember { mutableStateOf<RecapInfo?>(null) }
@@ -870,6 +881,12 @@ fun ThingScreen(
             customization = customization,
             onUpdate = onUpdateCustomization,
             onDismiss = { showCustomizer = false },
+            presence = state.presence,
+            onClearPresenceHistory = { onSendCommand("""{"cmd":"clear_presence_history"}""") },
+            onFaceSetup = {
+                showCustomizer = false
+                showFaceEnrollment = true
+            },
         )
 
     }

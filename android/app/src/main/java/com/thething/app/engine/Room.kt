@@ -1474,8 +1474,12 @@ class Room(val w: Int, val h: Int) {
                     val indent = (hash(idx / 3 + 77) % 3) * 2
                     val col = cols[hash(idx * 7 + 3) % cols.size]
                     val xs = x0 + 1 + indent
-                    f.hline(xs, min(x0 + sw - 2, xs + len), yy, col)
-                    if (hash(idx * 13) % 3 == 0) f.hline(xs + len + 2, min(x0 + sw - 2, xs + len + 4), yy, cols[(hash(idx) + 1) % cols.size])
+                    val screenRight = x0 + sw - 2
+                    f.hline(xs, min(screenRight, xs + len), yy, col)
+                    val accentStart = xs + len + 2
+                    if (hash(idx * 13) % 3 == 0 && accentStart <= screenRight) {
+                        f.hline(accentStart, min(screenRight, accentStart + 2), yy, cols[(hash(idx) + 1) % cols.size])
+                    }
                 }
                 if ((t % 0.8f) < 0.45f) f.set(x0 + 2, y0 + sh - 1, WHITE)
                 if (env.isListeningMusic) {

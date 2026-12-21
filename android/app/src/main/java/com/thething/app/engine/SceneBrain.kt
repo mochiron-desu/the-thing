@@ -566,6 +566,7 @@ class SceneBrain(private val room: Room) {
             (rig.pose == Pose.WALK || rig.pose == Pose.HOP) && currentBgLabel != null -> currentBgLabel
             currentBgLabel != null -> currentBgLabel
             activeState == "idle" && offlineNode != null -> "Mesh alert: ${offlineNode.name} offline"
+            activeState == "idle" && liveMood == "At the Desk" -> "At the Desk"
             activeState == "idle" -> {
                 // Expressive, not chatty: show idle activity thought briefly at the start of each cycle, then rest quietly
                 if (idleTimer > 8.5f) null
