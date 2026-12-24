@@ -17,6 +17,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.thething.app.model.ThingCustomization
 import com.thething.app.net.ThingSocketClient
 import com.thething.app.ui.ThingScreen
+import com.thething.app.net.ThingSocketClient.WifiConfig
 
 class MainActivity : ComponentActivity() {
     private val socketClient = ThingSocketClient()
@@ -40,8 +41,20 @@ class MainActivity : ComponentActivity() {
             oledShift = prefs.getBoolean("oledShift", true),
             showVitals = prefs.getBoolean("showVitals", true),
             soundAlerts = prefs.getBoolean("soundAlerts", true),
+            filmGrain = prefs.getBoolean("filmGrain", false),
+            ambientSounds = prefs.getBoolean("ambientSounds", false),
             faceTrackingEnabled = prefs.getBoolean("faceTrackingEnabled", true),
+            characterPack = prefs.getString("characterPack", "") ?: "",
         )
+
+        val savedHost = prefs.getString("wifiHost", null)
+        val savedToken = prefs.getString("wifiToken", null)
+        val savedFp = prefs.getString("wifiFp", null)
+        val savedPort = prefs.getInt("wifiPort", 27193)
+        val hasWifi = !savedHost.isNullOrBlank() && !savedToken.isNullOrBlank() && !savedFp.isNullOrBlank()
+        if (hasWifi) {
+            socketClient.setWifiConfig(WifiConfig(savedHost!!, savedPort, savedFp!!, savedToken!!))
+        }
 
         socketClient.start()
 
@@ -50,6 +63,8 @@ class MainActivity : ComponentActivity() {
             val connection by socketClient.connection.collectAsState()
             var customization by remember { mutableStateOf(initialCustom) }
             var sleepDimmed by remember { mutableStateOf(false) }
+            var wifiPaired by remember { mutableStateOf(hasWifi) }
+            val wifiStatus by socketClient.wifiStatus.collectAsState()
 
             LaunchedEffect(customization.keepScreenOn) {
                 if (customization.keepScreenOn) {
@@ -84,10 +99,39 @@ class MainActivity : ComponentActivity() {
                         .putBoolean("oledShift", updated.oledShift)
                         .putBoolean("showVitals", updated.showVitals)
                         .putBoolean("soundAlerts", updated.soundAlerts)
+                        .putBoolean("filmGrain", updated.filmGrain)
+                        .putBoolean("ambientSounds", updated.ambientSounds)
                         .putBoolean("faceTrackingEnabled", updated.faceTrackingEnabled)
+                        .putString("characterPack", updated.characterPack)
                         .apply()
                 },
                 onSendCommand = { json -> socketClient.sendJson(json) },
+                wifiStatus = wifiStatus,
+                wifiPaired = wifiPaired,
+                onPairWifi = { link ->
+                    socketClient.pairWithLink(link) { result ->
+                        val cfg = result.config
+                        if (result.ok && cfg != null) {
+                            prefs.edit()
+                                .putString("wifiHost", cfg.host)
+                                .putInt("wifiPort", cfg.port)
+                                .putString("wifiFp", cfg.fingerprint)
+                                .putString("wifiToken", cfg.token)
+                                .apply()
+                            runOnUiThread { wifiPaired = true }
+                        }
+                    }
+                },
+                onUseUsb = {
+                    prefs.edit()
+                        .remove("wifiHost")
+                        .remove("wifiPort")
+                        .remove("wifiFp")
+                        .remove("wifiToken")
+                        .apply()
+                    wifiPaired = false
+                    socketClient.setWifiConfig(null)
+                },
             )
         }
     }

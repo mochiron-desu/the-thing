@@ -2,6 +2,8 @@ package com.thething.app.engine
 
 import com.thething.app.model.BgActivity
 import com.thething.app.model.ReactionInfo
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.min
@@ -478,8 +480,9 @@ class SceneBrain(private val room: Room) {
                 sayTemporarily("All tests green!", 4.5f)
             }
             "agent.completed" -> {
+                val who = reactionAgentName(rx)
                 rig.moodTone = 1; moodToneTimer = 3.8f; landingSquash = 0.24f
-                sayTemporarily("Antigravity finished its run!", 4.5f)
+                sayTemporarily("$who finished its run!", 4.5f)
             }
             "power.full" -> {
                 rig.moodTone = 1; moodToneTimer = 3.2f
@@ -508,6 +511,17 @@ class SceneBrain(private val room: Room) {
                 rig.moodTone = 1; moodToneTimer = 2.8f
                 sayTemporarily("Download finished!", 3.8f)
             }
+        }
+    }
+
+    /** Agent display name from the reaction payload, falling back to the event source. */
+    private fun reactionAgentName(rx: ReactionInfo): String {
+        val fromData = rx.data?.get("agent")?.jsonPrimitive?.contentOrNull?.trim()
+        if (!fromData.isNullOrEmpty()) return fromData
+        return when (rx.source.lowercase()) {
+            "codex" -> "Codex"
+            "freebuff" -> "FreeBuff"
+            else -> "Antigravity"
         }
     }
 

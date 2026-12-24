@@ -70,6 +70,7 @@ class WebTriggerServer:
         self._alert_id: Optional[str] = None
         self._alert_buzzer: bool = True
         self._active_delivery_id: Optional[str] = None
+        self._toast: Optional[Dict[str, Any]] = None
 
     def start(self) -> None:
         if self._server is None:
@@ -136,6 +137,58 @@ class WebTriggerServer:
             self.health.record_ok(0.1, f"alert={safe_msg}")
         return aid
 
+    def queue_toast(
+        self,
+        app: str = "The Thing",
+        title: str = "Notification",
+        text: str = "",
+        seconds: float = 6.0,
+        wake: bool = False,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Queue a short watch-style notification card for the phone."""
+        ts = time.time() if now is None else now
+        ttl = max(1.0, min(60.0, float(seconds or 6.0)))
+        clean_app = " ".join(str(app or "The Thing").split())[:32]
+        clean_title = " ".join(str(title or "Notification").split())[:80]
+        clean_text = " ".join(str(text or "").split())[:280]
+        item = {
+            "id": uuid.uuid4().hex[:10],
+            "app": clean_app,
+            "title": clean_title,
+            "text": clean_text,
+            "wake": bool(wake),
+            "created_at": round(ts, 2),
+            "expires_at": round(ts + ttl, 2),
+            "locked": False,
+        }
+        self._toast = item
+        if self.health:
+            self.health.event_count += 1
+            self.health.record_ok(0.1, f"toast={clean_title}")
+        return item
+
+    def toast_state(self, now: Optional[float] = None, redact: bool = False) -> Optional[Dict[str, Any]]:
+        ts = time.time() if now is None else now
+        item = self._toast
+        if item is None:
+            return None
+        if ts >= float(item.get("expires_at", 0.0)):
+            self._toast = None
+            return None
+        if redact:
+            # Never send private text to the phone while the laptop is locked.
+            return {
+                "id": item["id"],
+                "app": "Notification",
+                "title": "New notification",
+                "text": "",
+                "wake": bool(item.get("wake", False)),
+                "expires_at": item["expires_at"],
+                "locked": True,
+            }
+        return dict(item)
+
     def led_board_state(
         self,
         snap: TelemetrySnapshot,
@@ -143,6 +196,7 @@ class WebTriggerServer:
         media: MediaStatus,
         connector: Optional[Dict[str, Any]] = None,
         now: Optional[float] = None,
+        info_override: Optional[str] = None,
     ) -> Dict[str, Any]:
         ts = time.time() if now is None else now
         if self._alert_id is not None and (self._alert_active_until is None or ts < self._alert_active_until):
@@ -157,6 +211,9 @@ class WebTriggerServer:
         self._active_delivery_id = None
         if snap.screen_locked or snap.system_suspending:
             return {"mode": "off", "text": "", "alert_id": None, "buzzer": False}
+
+        if info_override:
+            return {"mode": "info", "text": sanitize_led_message(info_override, "THING"), "alert_id": None, "buzzer": False}
 
         # Ambient informative LED ticker derived from live telemetry
         if snap.mic_active:
@@ -257,10 +314,12 @@ class WebTriggerServer:
         if method == "GET" and clean_path == "/health":
             return 200, resp_headers, json.dumps({"ok": True})
 
-        if method != "POST" or clean_path != "/api/v1/alert":
+        is_notify = clean_path == "/api/v1/notify"
+        if method != "POST" or (clean_path != "/api/v1/alert" and not is_notify):
             return 404, resp_headers, json.dumps({"error": "not_found"})
 
-        if len(body) > 1024:
+        max_body = 4096 if is_notify else 1024
+        if len(body) > max_body:
             return 413, resp_headers, json.dumps({"error": "payload_too_large"})
 
         if self.shared_secret:
@@ -279,6 +338,31 @@ class WebTriggerServer:
 
         if not isinstance(data, dict):
             return 400, resp_headers, json.dumps({"error": "invalid_json"})
+
+        if is_notify:
+            delivery_id = headers.get("x-relay-delivery-id", "").strip()[:64]
+            if delivery_id and delivery_id in self._seen_deliveries:
+                return 200, resp_headers, json.dumps({"ok": True, "deduplicated": True})
+            try:
+                is_loopback = ipaddress.ip_address(peer_ip).is_loopback
+            except ValueError:
+                is_loopback = False
+            is_local_script = bool(is_loopback and not headers.get("origin") and not headers.get("x-forwarded-for") and not headers.get("cf-connecting-ip"))
+            if not is_local_script:
+                client_ip = self._resolve_client_ip(headers, peer_ip)
+                if not self._check_rate_limit(client_ip, ts):
+                    return 429, resp_headers, json.dumps({"error": "rate_limited"})
+            if delivery_id:
+                self._seen_deliveries.append(delivery_id)
+            title = str(data.get("title") or "Notification")
+            app = str(data.get("app") or "The Thing")
+            text = str(data.get("text") or data.get("body") or "")
+            try:
+                seconds = float(data.get("seconds", 6.0) or 6.0)
+            except Exception:
+                seconds = 6.0
+            item = self.queue_toast(app=app, title=title, text=text, seconds=seconds, wake=bool(data.get("wake", True)), now=ts)
+            return 200, resp_headers, json.dumps({"ok": True, "id": item["id"]})
 
         kind = str(data.get("kind", "alert")).lower()
         if kind not in ("alert", "ping"):
@@ -351,7 +435,9 @@ class WebTriggerServer:
                     await self._write_response(writer, 400, {"Content-Type": "application/json", "Connection": "close"}, '{"error":"bad_content_length"}')
                     return
 
-            if content_len > 1024:
+            path_only = path.split("?", 1)[0]
+            max_body = 4096 if path_only == "/api/v1/notify" else 1024
+            if content_len > max_body:
                 await self._write_response(writer, 413, {"Content-Type": "application/json", "Connection": "close"}, '{"error":"payload_too_large"}')
                 return
 

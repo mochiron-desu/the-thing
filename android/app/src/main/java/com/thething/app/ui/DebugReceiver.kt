@@ -14,6 +14,7 @@ object DebugControls {
     @Volatile var frozen: Boolean = false
     @Volatile var overlay: Boolean = false
     @Volatile var screenshotRequested: Boolean = false
+    @Volatile var dashboardTest: String? = null
 }
 
 class DebugReceiver : BroadcastReceiver() {
@@ -38,6 +39,7 @@ class DebugReceiver : BroadcastReceiver() {
             "freeze" -> DebugControls.frozen = intent.getBooleanExtra("enabled", true)
             "overlay" -> DebugControls.overlay = intent.getBooleanExtra("enabled", true)
             "screenshot" -> DebugControls.screenshotRequested = true
+            "dashboard_test" -> DebugControls.dashboardTest = intent.getStringExtra("mode")
         }
     }
 

@@ -180,6 +180,112 @@ object RetroSfx {
         Note(440f, 261.63f, 110, Wave.TRIANGLE, 0.18f),
     )
 
+    // ----- Optional looping ambient bed (rain / night / day) -----
+    private val ambientLock = Any()
+    private var ambientTrack: AudioTrack? = null
+    private var ambientGeneration = 0
+
+    /** Starts a quiet seamless loop. Calling it again replaces the current loop. */
+    fun startAmbientLoop(variant: String) {
+        val generation: Int
+        synchronized(ambientLock) {
+            releaseAmbientTrack()
+            ambientGeneration++
+            generation = ambientGeneration
+        }
+        scope.launch {
+            try {
+                val pcm = synthesizeAmbient(variant)
+                if (pcm.isEmpty()) return@launch
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build(),
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(SAMPLE_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(pcm.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+
+                track.write(pcm, 0, pcm.size)
+                track.setLoopPoints(0, pcm.size, -1)
+                track.setVolume(0.55f)
+                synchronized(ambientLock) {
+                    if (generation != ambientGeneration) {
+                        track.release()
+                        return@launch
+                    }
+                    ambientTrack = track
+                }
+                track.play()
+            } catch (_: Exception) {
+                // Ignore audio hardware errors (e.g. emulator or busy sink)
+            }
+        }
+    }
+
+    fun stopAmbientLoop() {
+        synchronized(ambientLock) {
+            ambientGeneration++
+            releaseAmbientTrack()
+        }
+    }
+
+    private fun releaseAmbientTrack() {
+        ambientTrack?.let { track ->
+            try {
+                track.stop()
+            } catch (_: Exception) {
+            }
+            try {
+                track.release()
+            } catch (_: Exception) {
+            }
+        }
+        ambientTrack = null
+    }
+
+    /** Builds a 4 second seamless loop: soft noise rain, night crickets, or a warm day pad. */
+    private fun synthesizeAmbient(variant: String): ShortArray {
+        val loopSec = 4
+        val count = SAMPLE_RATE * loopSec
+        val out = ShortArray(count)
+        var phase = 0.0
+        for (i in 0 until count) {
+            val loopPos = i.toFloat() / count
+            val swell = 0.55f + 0.45f * sin(2.0 * PI * 2.0 * loopPos).toFloat()
+            val sample = when (variant) {
+                "rain" -> (Random.nextFloat() * 2f - 1f) * swell * 0.14f
+                "night" -> {
+                    val pulse = sin(2.0 * PI * 3.0 * loopPos).toFloat().coerceAtLeast(0f)
+                    val gate = pulse * pulse * pulse * pulse * pulse * pulse
+                    phase += 2200.0 / SAMPLE_RATE
+                    val p = (phase - phase.toInt()).toFloat()
+                    val tone = if (p < 0.5) 1f else -1f
+                    tone * gate * 0.05f
+                }
+                else -> {
+                    phase += 196.0 / SAMPLE_RATE
+                    val p = (phase - phase.toInt()).toFloat()
+                    val tri = if (p < 0.5) p * 4f - 1f else 3f - p * 4f
+                    tri * 0.055f * swell
+                }
+            }
+            out[i] = (sample * Short.MAX_VALUE).toInt()
+                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                .toShort()
+        }
+        return out
+    }
+
     private fun play(vararg notes: Note) {
         scope.launch {
             try {

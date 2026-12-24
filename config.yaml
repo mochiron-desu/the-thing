@@ -6,6 +6,11 @@ server:
   port: 27190
   adb_auto_reverse: true
   adb_auto_launch: true
+  # New USB phones must be trusted before adb reverse / auto-launch.
+  # The first run adopts phones that are already plugged in.
+  adb_require_trust: true
+  adb_auto_trust_initial: true
+  adb_trust_path: "~/.config/the-thing/trusted_usb.json"
   poll_interval_sec: 1.0
   heartbeat_sec: 15.0
 
@@ -13,12 +18,43 @@ character:
   name: "The Thing"
   palette: "cyber_mint"   # cyber_mint | mochi_cream | retro_amber | lavender | midnight
   accessory: "none"       # none | beanie | glasses | sprout | crown
+  pack: ""               # optional phone animation pack name (phone: Auto)
+
+# Phone-side Allow / Deny for AI approval prompts (install hooks with scripts/install_approval_hooks.py).
+approvals:
+  enabled: true
+  host: "127.0.0.1"
+  port: 27192
+  timeout_sec: 120.0
+  max_pending: 8
+
+# Optional TLS WebSocket link for the phone without a USB cable (pair with scripts/pair_wifi.py).
+wifi_link:
+  enabled: true
+  host: "0.0.0.0"
+  port: 27193
+  code_ttl_sec: 300.0
+  state_path: "~/.config/the-thing/wifi-link.json"
+  tls_dir: "~/.config/the-thing/tls"
+
+# Config-driven when -> then rules. See daemon/rules.py for supported conditions and actions.
+rules: []
 
 # Living-room behavior is currently an Android-side feature flag reserved for P3.
 life:
   enabled: true
   session_idle_reset_min: 2.0
   activity_days: 35
+
+# Antigravity AI quota shown on the phone dashboard (reads `agy usage --json`).
+# Weekly snapshots power the depletion graph and burn estimate.
+quota:
+  enabled: true
+  interval_sec: 120.0
+  snapshot_interval_sec: 300.0
+  history_path: "~/.local/state/the-thing/quota-history.json"
+  history_days: 8
+  binary: ""
 
 antigravity:
   enabled: true

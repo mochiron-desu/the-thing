@@ -132,6 +132,53 @@ class EngineTest {
     }
 
     @Test
+    fun characterPackParsesPetJsonAndResolvesAnimationFallbacks() {
+        val opts = CharacterPackLoader.parsePetJson(
+            """{"fps":8,"anchor":"center","anims":{"working":{"fps":10}},"transitions":{"idle>working":"wake"}}"""
+        )
+        assertEquals(8f, opts.fps)
+        assertEquals("center", opts.anchor)
+        assertEquals(10f, opts.anims["working"])
+        assertEquals("wake", opts.transitions["idle>working"])
+
+        val avail = setOf("idle", "idle-wave", "idle-blink", "thinking", "celebrate", "sad", "alert", "sleeping", "hot", "listening", "music", "wake")
+        assertEquals("sleeping", resolveCharacterAnimation(avail, "sleeping", "idle"))
+        assertEquals("alert", resolveCharacterAnimation(avail, "approval_needed", "waiting"))
+        assertEquals("thinking", resolveCharacterAnimation(avail, "working", "thinking"))
+        assertEquals("celebrate", resolveCharacterAnimation(avail, "working", "editing", "build.succeeded"))
+        assertEquals("sad", resolveCharacterAnimation(avail, "working", "editing", "build.failed"))
+        assertEquals("listening", resolveCharacterAnimation(avail, "on_call", "idle"))
+        assertEquals("music", resolveCharacterAnimation(avail, "media", "idle"))
+        assertEquals("hot", resolveCharacterAnimation(avail, "overheated", "idle"))
+        assertEquals("idle", resolveCharacterAnimation(setOf("idle"), "approval_needed", "waiting"))
+
+        val variants = setOf("idle", "idle-wave", "idle-blink")
+        val a = resolveCharacterAnimation(variants, "idle", "idle", null, 0)
+        val b = resolveCharacterAnimation(variants, "idle", "idle", null, 1)
+        assertTrue(a.startsWith("idle-") && b.startsWith("idle-"))
+        assertTrue(a != b)
+    }
+
+    @Test
+    fun characterPackDiscoversFramesAndValidNames() {
+        val dir = java.nio.file.Files.createTempDirectory("pack").toFile()
+        val pack = java.io.File(dir, "polvo").apply { mkdirs() }
+        java.io.File(pack, "idle_0.png").writeBytes(ByteArray(0))
+        java.io.File(pack, "idle_1.png").writeBytes(ByteArray(0))
+        java.io.File(pack, "idle_3.png").writeBytes(ByteArray(0))
+        java.io.File(pack, "thinking_0.png").writeBytes(ByteArray(0))
+        java.io.File(dir, "BAD NAME").mkdirs()
+        val anims = CharacterPackLoader.discoverAnimations(pack)
+        assertEquals(setOf("idle", "thinking"), anims.keys)
+        assertEquals(2, anims["idle"])
+        assertEquals(listOf("polvo"), CharacterPackLoader.listPacks(dir))
+        assertTrue(CharacterPackLoader.validName("my-cat_2"))
+        assertFalse(CharacterPackLoader.validName("_cat"))
+        assertFalse(CharacterPackLoader.validName("../escape"))
+        dir.deleteRecursively()
+    }
+
+    @Test
     fun stateGradeLofiNightAndMarqueeQuipsWork() {
         val room = Room(216, 100)
         assertEquals("night", room.resolveTheme("lofi_night", minuteOfDay = 720))

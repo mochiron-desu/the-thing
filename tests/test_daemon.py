@@ -947,5 +947,311 @@ class TestRelayAckAndDaemonCommands(unittest.TestCase):
         self.assertIn("X-Thing-Session", worker_js)
 
 
+class TestApprovalsAndWifi(unittest.TestCase):
+    def test_approval_store_waits_for_phone_and_fails_open(self) -> None:
+        from daemon.watchers.approvals import ApprovalStore
+
+        async def answered() -> tuple[str | None, dict]:
+            store = ApprovalStore(timeout_sec=10.0, has_phone=lambda: True)
+            task = asyncio.create_task(
+                store.ask(
+                    source="codex",
+                    tool="Bash",
+                    detail="rm -rf build",
+                    project="proj",
+                    cwd="/tmp/proj",
+                    high_risk=True,
+                )
+            )
+            await asyncio.sleep(0.02)
+            snap = store.snapshot()
+            self.assertEqual(len(snap), 1)
+            self.assertEqual(snap[0]["source"], "codex")
+            self.assertTrue(snap[0]["high_risk"])
+            self.assertTrue(store.decide(snap[0]["id"], "deny"))
+            return await task, snap[0]
+
+        decision, _ = asyncio.run(answered())
+        self.assertEqual(decision, "deny")
+
+        no_phone = ApprovalStore(timeout_sec=10.0, has_phone=lambda: False)
+        res = asyncio.run(no_phone.ask(source="codex", tool="Bash", detail="ls", project="p", cwd="", high_risk=True))
+        self.assertIsNone(res)
+
+    def test_approval_hook_shapes(self) -> None:
+        from daemon.watchers.approvals import format_hook_response, normalize_hook_request
+
+        req = normalize_hook_request(
+            "antigravity",
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": "c1",
+                "toolCall": {
+                    "name": "ask_question",
+                    "args": {"questions": [{"question": "Deploy now?", "options": ["Yes", "No"]}]},
+                },
+            },
+        )
+        self.assertIsNotNone(req)
+        assert req is not None
+        self.assertEqual(req["tool"], "ask_question")
+        self.assertEqual(req["detail"], "Deploy now?")
+        self.assertEqual(format_hook_response("antigravity", "allow"), {"decision": "auto_approve"})
+        self.assertEqual(format_hook_response("antigravity", "deny")["decision"], "deny")
+        # Normal tool calls and file edits must not trigger phone confirmation cards.
+        for ignored in ("run_command", "write_file", "edit_file", "call_mcp_tool", "browser_navigate"):
+            self.assertIsNone(
+                normalize_hook_request(
+                    "antigravity",
+                    {
+                        "hookEventName": "PreToolUse",
+                        "toolCall": {"name": ignored, "args": {"Path": "/tmp/a.py"}},
+                    },
+                )
+            )
+        codex_req = normalize_hook_request(
+            "codex",
+            {"tool_name": "Read", "tool_input": {"file_path": "/tmp/a.py"}, "cwd": "/tmp/proj"},
+        )
+        self.assertIsNotNone(codex_req)
+        assert codex_req is not None
+        self.assertFalse(codex_req["high_risk"])
+        self.assertEqual(codex_req["project"], "proj")
+        allow = format_hook_response("codex", "allow")
+        assert allow is not None
+        self.assertEqual(
+            allow["hookSpecificOutput"]["decision"]["behavior"], "allow"
+        )
+        deny = format_hook_response("codex", "deny")
+        assert deny is not None
+        self.assertEqual(deny["hookSpecificOutput"]["decision"]["behavior"], "deny")
+        self.assertIsNone(format_hook_response("claude", "invalid"))
+
+    def test_hook_install_preserves_user_entries_and_removes(self) -> None:
+        import json
+        import tempfile
+
+        from daemon.watchers.approvals import configure_hook, hook_status
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            codex_path = tmp / "codex-hooks.json"
+            codex_path.write_text(
+                json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "mine"}]}]}}),
+                encoding="utf-8",
+            )
+            configure_hook("codex", install=True, port=27192, timeout_sec=120, path=codex_path)
+            data = json.loads(codex_path.read_text(encoding="utf-8"))
+            self.assertIn("PreToolUse", data["hooks"])
+            perms = data["hooks"]["PermissionRequest"]
+            self.assertIn("27192/api/hooks/codex/permission", json.dumps(perms))
+            self.assertTrue((tmp / "codex-hooks.json.thething.bak").is_file())
+            status = hook_status(27192, {"codex": codex_path})
+            self.assertTrue(status[0]["installed"])
+            configure_hook("codex", install=False, port=27192, timeout_sec=120, path=codex_path)
+            data = json.loads(codex_path.read_text(encoding="utf-8"))
+            self.assertNotIn("PermissionRequest", data["hooks"])
+            self.assertIn("PreToolUse", data["hooks"])
+
+            anti_path = tmp / "hooks.json"
+            configure_hook("antigravity", install=True, port=27192, timeout_sec=120, path=anti_path)
+            data = json.loads(anti_path.read_text(encoding="utf-8"))
+            self.assertIn("thething-approvals", data)
+            self.assertIn("PreToolUse", data["thething-approvals"])
+            matcher = data["thething-approvals"]["PreToolUse"][0]["matcher"]
+            self.assertEqual(matcher, "ask_question|ask_permission")
+            configure_hook("antigravity", install=False, port=27192, timeout_sec=120, path=anti_path)
+            data = json.loads(anti_path.read_text(encoding="utf-8"))
+            self.assertNotIn("thething-approvals", data)
+
+    def test_wifi_pairing_code_is_single_use_and_expires(self) -> None:
+        import tempfile
+
+        from daemon.watchers.wifi_link import WifiLinkServer, parse_pairing_link
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            srv = WifiLinkServer(
+                port=27193,
+                code_ttl_sec=300.0,
+                state_path=tmp / "wifi.json",
+                tls_dir=tmp / "tls",
+            )
+            srv.ssl_context()
+            self.assertEqual(len(srv.fingerprint), 64)
+            info = srv.create_pairing(now=100.0)
+            parsed = parse_pairing_link(info["link"])
+            self.assertEqual(parsed["code"], info["code"])
+            self.assertEqual(parsed["fp"], srv.fingerprint)
+            self.assertEqual(parsed["port"], 27193)
+            self.assertTrue(parsed["hosts"])
+
+            token = srv.claim_code(info["code"], now=101.0)
+            self.assertIsNotNone(token)
+            assert token is not None
+            self.assertTrue(srv.verify_token(token))
+            self.assertIsNone(srv.claim_code(info["code"], now=102.0))
+            self.assertFalse(srv.verify_token("wrong"))
+
+            info2 = srv.create_pairing(now=200.0)
+            self.assertIsNone(srv.claim_code(info2["code"], now=1000.0))
+
+            reloaded = WifiLinkServer(port=27193, state_path=tmp / "wifi.json", tls_dir=tmp / "tls")
+            self.assertTrue(reloaded.verify_token(token))
+
+
+class TestRulesAndNotify(unittest.TestCase):
+    def test_rules_fire_once_debounce_hold_and_led(self) -> None:
+        from daemon.rules import RuleEngine
+
+        eng = RuleEngine(
+            [
+                {
+                    "id": "hot",
+                    "when": {"cpu_percent_above": 80},
+                    "then": [{"action": "notify", "title": "Laptop hot", "text": "Cool down"}],
+                    "for_sec": 2,
+                    "hold_sec": 4,
+                    "cooldown_sec": 10,
+                },
+                {"id": "bad", "when": {"nope": 1}, "then": [{"action": "notify"}]},
+            ]
+        )
+        active, fired = eng.update({"cpu_percent": 90}, now=100.0)
+        self.assertEqual(fired, [])
+        active, fired = eng.update({"cpu_percent": 90}, now=101.9)
+        self.assertEqual(fired, [])
+        active, fired = eng.update({"cpu_percent": 90}, now=102.0)
+        self.assertEqual([f["action"] for f in fired], ["notify"])
+        self.assertIn("hot", active)
+        active, fired = eng.update({"cpu_percent": 90}, now=103.0)
+        self.assertEqual(fired, [])
+        # Condition clears but holds for 4 s before the rule ends.
+        active, fired = eng.update({"cpu_percent": 10}, now=110.0)
+        self.assertIn("hot", active)
+        active, fired = eng.update({"cpu_percent": 10}, now=113.9)
+        self.assertIn("hot", active)
+        active, fired = eng.update({"cpu_percent": 10}, now=114.1)
+        self.assertNotIn("hot", active)
+
+        led = RuleEngine(
+            [
+                {
+                    "id": "approve",
+                    "when": {"agent_state": "approval_needed"},
+                    "then": [{"action": "led", "text": "APPROVE"}],
+                }
+            ]
+        )
+        active, fired = led.update({"agent_state": "approval_needed"}, now=10.0)
+        self.assertIn("approve", active)
+        self.assertEqual(led.led_text(active), "APPROVE")
+        active, _ = led.update({"agent_state": "idle"}, now=20.0)
+        self.assertIn("approve", active)  # held for hold_sec (4 s) after the condition clears
+        active, _ = led.update({"agent_state": "idle"}, now=24.1)
+        self.assertEqual(active, [])
+
+    def test_notify_endpoint_queues_and_redacts_toast(self) -> None:
+        import json
+
+        bus = EventBus()
+        srv = WebTriggerServer(bus, global_cooldown_sec=1.0, per_ip_limit=5)
+        status, _, body = srv.process_http_request(
+            "POST",
+            "/api/v1/notify",
+            {"content-type": "application/json"},
+            json.dumps({"title": "CI", "text": "All tests passed on main", "app": "GitHub", "seconds": 5}).encode(),
+            now=100.0,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(body)["ok"])
+        toast = srv.toast_state(now=101.0)
+        self.assertIsNotNone(toast)
+        assert toast is not None
+        self.assertEqual(toast["title"], "CI")
+        self.assertFalse(toast["locked"])
+        masked = srv.toast_state(now=101.0, redact=True)
+        assert masked is not None
+        self.assertTrue(masked["locked"])
+        self.assertEqual(masked["title"], "New notification")
+        self.assertEqual(masked["text"], "")
+        self.assertIsNone(srv.toast_state(now=106.0))
+        status413, _, _ = srv.process_http_request(
+            "POST", "/api/v1/notify", {"content-type": "application/json"}, b"x" * 5000, now=110.0
+        )
+        self.assertEqual(status413, 413)
+
+    def test_payload_redacts_notifications_while_locked_and_prioritizes_approvals(self) -> None:
+        cfg = ConfigStore(Path("/nonexistent/config.yaml"))
+        notif = NotificationEvent(app="Teams", summary="Secret DM", body="private", is_teams=True, timestamp=time.time())
+        locked = LayeredStateResolver().build_payload(
+            cfg=cfg,
+            agy=AntigravityStatus(),
+            media=MediaStatus(),
+            notif=notif,
+            snap=TelemetrySnapshot(screen_locked=True),
+            bus=EventBus(),
+            notif_history=[{"app": "Teams", "summary": "Secret DM", "is_teams": True, "ts": 1.0}],
+            toast={"id": "t1", "app": "CI", "title": "Secret title", "text": "secret", "wake": True, "expires_at": 99.0},
+        )
+        self.assertTrue(locked["notification"]["locked"])
+        self.assertEqual(locked["notification"]["summary"], "New notification")
+        self.assertEqual(locked["notification"]["body"], "")
+        self.assertEqual(locked["notification_history"], [])
+        self.assertTrue(locked["toast"]["locked"])
+        self.assertEqual(locked["toast"]["title"], "New notification")
+        self.assertEqual(locked["toast"]["text"], "")
+
+        unlocked = LayeredStateResolver().build_payload(
+            cfg=cfg,
+            agy=AntigravityStatus(),
+            media=MediaStatus(),
+            notif=notif,
+            snap=TelemetrySnapshot(),
+            bus=EventBus(),
+            approvals=[{"id": "a1", "source": "codex", "project": "proj", "tool": "Bash", "detail": "pytest", "high_risk": True, "created_at": 1.0, "expires_at": 2.0, "remaining_sec": 1.0}],
+            toast={"id": "t2", "app": "CI", "title": "CI", "text": "green", "wake": True, "expires_at": 99.0},
+            rules_active=["hot"],
+        )
+        self.assertEqual(unlocked["primary_state"], "approval_needed")
+        self.assertEqual(unlocked["approvals"]["count"], 1)
+        self.assertEqual(unlocked["rules"]["active"], ["hot"])
+        self.assertFalse(unlocked["toast"]["locked"])
+        self.assertEqual(unlocked["toast"]["title"], "CI")
+        self.assertEqual(unlocked["notification"]["summary"], "Secret DM")
+
+    def test_adb_trust_migrates_then_holds_new_phones(self) -> None:
+        import tempfile
+
+        class FakeAdb(AdbBridge):
+            def __init__(self, devices: list[str], **kwargs: object) -> None:
+                super().__init__(27190, auto_launch=False, **kwargs)
+                self.devices = devices
+
+            async def _run_adb(self, *args: str) -> tuple[int, str]:
+                if args and args[0] == "devices":
+                    return 0, "List of devices attached\n" + "".join(f"{s}\tdevice\n" for s in self.devices)
+                if "reverse" in args and "--list" in args:
+                    return 0, ""
+                return 0, ""
+
+        with tempfile.TemporaryDirectory() as td:
+            trust_path = Path(td) / "trusted_usb.json"
+            bridge = FakeAdb(["A", "B"], trust_path=trust_path, require_trust=True, auto_trust_initial=True)
+            connected = asyncio.run(bridge.sync_once())
+            self.assertEqual(sorted(connected), ["A", "B"])
+            self.assertEqual(bridge.pending_trust, [])
+            self.assertTrue(trust_path.is_file())
+
+            bridge.devices = ["A", "C"]
+            connected = asyncio.run(bridge.sync_once())
+            self.assertEqual(connected, ["A"])
+            self.assertEqual(bridge.pending_trust, ["C"])
+            bridge.trust_serial("C")
+            connected = asyncio.run(bridge.sync_once())
+            self.assertEqual(sorted(connected), ["A", "C"])
+            self.assertEqual(bridge.pending_trust, [])
+
+
 if __name__ == "__main__":
     unittest.main()

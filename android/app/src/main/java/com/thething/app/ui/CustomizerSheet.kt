@@ -2,6 +2,7 @@ package com.thething.app.ui
 
 import android.content.res.Configuration
 import androidx.compose.foundation.background
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -36,8 +37,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -46,8 +51,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.thething.app.engine.CharacterPackLoader
 import com.thething.app.model.ThingCustomization
 import com.thething.app.model.PresenceInfo
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -61,6 +68,10 @@ fun CustomizerSheet(
     onFaceSetup: () -> Unit,
     presence: PresenceInfo,
     onClearPresenceHistory: () -> Unit,
+    wifiStatus: String? = null,
+    wifiPaired: Boolean = false,
+    onPairWifi: (String) -> Unit = {},
+    onUseUsb: () -> Unit = {},
 ) {
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -98,6 +109,10 @@ fun CustomizerSheet(
                     onFaceSetup = onFaceSetup,
                     presence = presence,
                     onClearPresenceHistory = onClearPresenceHistory,
+                    wifiStatus = wifiStatus,
+                    wifiPaired = wifiPaired,
+                    onPairWifi = onPairWifi,
+                    onUseUsb = onUseUsb,
                 )
             }
         }
@@ -118,6 +133,10 @@ fun CustomizerSheet(
                     onFaceSetup = onFaceSetup,
                     presence = presence,
                     onClearPresenceHistory = onClearPresenceHistory,
+                    wifiStatus = wifiStatus,
+                    wifiPaired = wifiPaired,
+                    onPairWifi = onPairWifi,
+                    onUseUsb = onUseUsb,
                 )
             }
         }
@@ -132,7 +151,17 @@ private fun CustomizerContent(
     onFaceSetup: () -> Unit,
     presence: PresenceInfo,
     onClearPresenceHistory: () -> Unit,
+    wifiStatus: String? = null,
+    wifiPaired: Boolean = false,
+    onPairWifi: (String) -> Unit = {},
+    onUseUsb: () -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val packRoot = remember(context) {
+        File(context.getExternalFilesDir(null) ?: context.filesDir, "character_packs")
+    }
+    val packNames = remember(packRoot) { CharacterPackLoader.listPacks(packRoot) }
+    var pairingLink by remember { mutableStateOf("") }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -187,6 +216,74 @@ private fun CustomizerContent(
         TextButton(onClick = onClearPresenceHistory, modifier = Modifier.fillMaxWidth()) {
             Text("Clear recognized presence history", fontFamily = FontFamily.Monospace)
         }
+
+        // Connection (Wi-Fi pairing / USB)
+        SectionLabel("Connection")
+        Text(
+            text = if (wifiPaired) "PAIRED OVER WI-FI · USB is still tried first when plugged in" else "USB (ADB reverse) · Wi-Fi pairing optional",
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp,
+            color = Color(0xFFCBD5E1),
+        )
+        OutlinedTextField(
+            value = pairingLink,
+            onValueChange = { pairingLink = it },
+            modifier = Modifier.fillMaxWidth(),
+            label = { Text("Pairing link", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
+            textStyle = androidx.compose.ui.text.TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+            singleLine = true,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = { onPairWifi(pairingLink) }, enabled = pairingLink.isNotBlank()) {
+                Text("Pair over Wi-Fi", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+            }
+            if (wifiPaired) {
+                TextButton(onClick = onUseUsb) {
+                    Text("Use USB only", fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                }
+            }
+        }
+        wifiStatus?.let {
+            Text(it, fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = Color(0xFF94A3B8))
+        }
+        Text(
+            text = "Run scripts/pair_wifi.py on the laptop to get a one-time link.",
+            fontFamily = FontFamily.Monospace,
+            fontSize = 9.sp,
+            color = Color(0xFF64748B),
+        )
+
+        // Character pack
+        SectionLabel("Character pack")
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilterChip(
+                selected = customization.characterPack == "",
+                onClick = { onUpdate(customization.copy(characterPack = "")) },
+                label = { Text("Built-in", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
+            )
+            FilterChip(
+                selected = customization.characterPack == "auto",
+                onClick = { onUpdate(customization.copy(characterPack = "auto")) },
+                label = { Text("Auto", fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
+            )
+            packNames.forEach { name ->
+                FilterChip(
+                    selected = customization.characterPack == name,
+                    onClick = { onUpdate(customization.copy(characterPack = name)) },
+                    label = { Text(name, fontFamily = FontFamily.Monospace, fontSize = 11.sp) },
+                )
+            }
+        }
+        Text(
+            text = "Put PNG frames in Android/data/com.thething.app/files/character_packs/<name>/ (idle_0.png, thinking_0.png, ...). " +
+                "Optional pet.json sets fps, anchor and transitions.",
+            fontFamily = FontFamily.Monospace,
+            fontSize = 9.sp,
+            color = Color(0xFF64748B),
+        )
 
         // Palette Picker
         SectionLabel("Palette")

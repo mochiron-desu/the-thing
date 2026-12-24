@@ -44,8 +44,14 @@ class LayeredStateResolver:
         notif_history: Optional[List[Dict[str, Any]]] = None,
         led_board: Optional[Dict[str, Any]] = None,
         presence: Optional[Dict[str, Any]] = None,
+        approvals: Optional[List[Dict[str, Any]]] = None,
+        toast: Optional[Dict[str, Any]] = None,
+        rules_active: Optional[List[str]] = None,
+        quota: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         now = time.time()
+        approval_list = approvals or []
+        locked = bool(snap.screen_locked or snap.system_suspending)
         high_cpu = float(cfg.data["system"].get("high_cpu_threshold", 80.0))
         high_temp = float(cfg.data["system"].get("high_temp_threshold", 80.0))
         derived = self.derived_tracker.update(snap, high_cpu_thresh=high_cpu, high_temp_thresh=high_temp)
@@ -57,6 +63,10 @@ class LayeredStateResolver:
         elif snap.mic_active:
             primary = "on_call"
             mood = "On a call, keeping quiet"
+        elif approval_list:
+            primary = "approval_needed"
+            first = approval_list[0]
+            mood = str(first.get("detail") or first.get("tool") or "Waiting for your approval!")
         elif agy.state == "approval_needed":
             primary = "approval_needed"
             mood = agy.detail or "Waiting for your approval!"
@@ -107,7 +117,7 @@ class LayeredStateResolver:
             candidate_base = "sleeping"
         elif snap.mic_active:
             candidate_base = "call"
-        elif agy.state == "approval_needed":
+        elif approval_list or agy.state == "approval_needed":
             candidate_base = "approval"
         elif water is not None:
             candidate_base = "water"
@@ -143,7 +153,7 @@ class LayeredStateResolver:
             acc_override = "headset"
         elif snap.build_status == "running":
             acc_override = "goggles"
-        elif agy.state == "approval_needed":
+        elif approval_list or agy.state == "approval_needed":
             acc_override = "amber_flag"
         elif snap.vpn_connected:
             acc_override = "disguise_vpn"
@@ -194,6 +204,39 @@ class LayeredStateResolver:
             mood = str(bg_list[0]["label"])
 
         char_cfg = cfg.data.get("character", {})
+        # Privacy: while the laptop is locked, only a generic notification reaches the phone.
+        notif_payload: Optional[Dict[str, Any]] = None
+        if notif is not None:
+            if locked:
+                notif_payload = {
+                    "app": "Notification",
+                    "summary": "New notification",
+                    "body": "",
+                    "is_teams": False,
+                    "locked": True,
+                }
+            else:
+                notif_payload = {
+                    "app": notif.app,
+                    "summary": notif.summary,
+                    "body": notif.body,
+                    "is_teams": notif.is_teams,
+                    "locked": False,
+                }
+        toast_payload: Optional[Dict[str, Any]] = None
+        if toast is not None:
+            if locked:
+                toast_payload = {
+                    "id": toast.get("id"),
+                    "app": "Notification",
+                    "title": "New notification",
+                    "text": "",
+                    "wake": bool(toast.get("wake", False)),
+                    "expires_at": toast.get("expires_at"),
+                    "locked": True,
+                }
+            else:
+                toast_payload = {**toast, "locked": bool(toast.get("locked", False))}
         return {
             "schema": "2.0",
             "type": "state",
@@ -204,6 +247,7 @@ class LayeredStateResolver:
                 "name": char_cfg.get("name", "The Thing"),
                 "palette": char_cfg.get("palette", "cyber_mint"),
                 "accessory": char_cfg.get("accessory", "none"),
+                "pack": char_cfg.get("pack", ""),
             },
             "antigravity": {
                 "state": agy.state,
@@ -220,17 +264,23 @@ class LayeredStateResolver:
                 "artist": media.artist,
                 "album": media.album,
             },
-            "notification": (
-                {
-                    "app": notif.app,
-                    "summary": notif.summary,
-                    "body": notif.body,
-                    "is_teams": notif.is_teams,
-                }
-                if notif
-                else None
-            ),
-            "notification_history": notif_history or [],
+            "notification": notif_payload,
+            "notification_history": [] if locked else (notif_history or []),
+            "approvals": {
+                "active": approval_list,
+                "count": len(approval_list),
+            },
+            "toast": toast_payload,
+            "rules": {
+                "active": rules_active or [],
+            },
+            "quota": quota or {
+                "available": False,
+                "source": "antigravity",
+                "groups": [],
+                "lowest": None,
+                "updated_at": None,
+            },
             "system": {
                 "cpu_percent": snap.cpu_percent,
                 "ram_percent": snap.ram_percent,

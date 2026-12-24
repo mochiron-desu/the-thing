@@ -24,6 +24,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,11 +54,14 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -68,12 +72,15 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -85,16 +92,21 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.thething.app.audio.RetroSfx
+import com.thething.app.engine.CharacterPackLoader
+import com.thething.app.engine.CharacterPackPlayer
 import com.thething.app.engine.PixelBuffer
 import com.thething.app.engine.Room
 import com.thething.app.engine.RoomProp
 import com.thething.app.engine.SceneBrain
 import com.thething.app.engine.drawCharacter
+import com.thething.app.engine.drawCharacterPack
 import com.thething.app.model.ConnectionStatus
 import com.thething.app.model.RecapInfo
 import com.thething.app.model.ThingCustomization
 import com.thething.app.model.ThingState
+import androidx.compose.animation.core.Animatable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -111,6 +123,10 @@ fun ThingScreen(
     onUpdateCustomization: (ThingCustomization) -> Unit,
     onSendCommand: (String) -> Unit,
     onSleepDimChanged: (Boolean) -> Unit = {},
+    wifiStatus: String? = null,
+    wifiPaired: Boolean = false,
+    onPairWifi: (String) -> Unit = {},
+    onUseUsb: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var showFaceEnrollment by remember { mutableStateOf(false) }
@@ -125,6 +141,9 @@ fun ThingScreen(
         },
     )
     var showCustomizer by remember { mutableStateOf(false) }
+    // 0f = room, 1f = desk dashboard. Follows the finger while dragging.
+    var dashProgress by remember { mutableFloatStateOf(0f) }
+    val dashScope = rememberCoroutineScope()
     var activeInspector by remember { mutableStateOf<InspectorKind?>(null) }
     var cachedRecap by remember { mutableStateOf<RecapInfo?>(null) }
     var shiftTick by remember { mutableIntStateOf(0) }
@@ -132,6 +151,12 @@ fun ThingScreen(
     var tapWakeNonce by remember { mutableIntStateOf(0) }
     var tapWakeActive by remember { mutableStateOf(false) }
     var ledAlertOnceWake by remember { mutableStateOf(false) }
+    var bridgeLastSeenSec by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(connection, state.timestamp) {
+        if (connection == ConnectionStatus.CONNECTED) {
+            bridgeLastSeenSec = System.currentTimeMillis() / 1000L
+        }
+    }
 
     if (state.recap.active) {
         cachedRecap = state.recap
@@ -150,10 +175,14 @@ fun ThingScreen(
     val isDisconnected = connection != ConnectionStatus.CONNECTED && customization.previewState == null
     val isLedAlert = state.ledBoard.mode == "alert" && customization.previewState == null
     val isSleeping = activeState == "sleeping" || state.system.screenLocked || state.layers.base == "sleeping"
+    LaunchedEffect(isSleeping) {
+        if (isSleeping) dashProgress = 0f
+    }
     val hasActiveTrigger = (!isDisconnected && !isSleeping) ||
         (isLedAlert && ledAlertOnceWake) ||
         showCustomizer ||
         activeInspector != null ||
+        (dashProgress > 0.001f && !isSleeping) ||
         tapWakeActive
     val shouldDimScreen = !hasActiveTrigger
     val dimAlpha by animateFloatAsState(
@@ -169,6 +198,15 @@ fun ThingScreen(
 
     val room = remember { Room(216, 100) }
     val brain = remember { SceneBrain(room) }
+    val characterPackRoot = remember(context) {
+        File(context.getExternalFilesDir(null) ?: context.filesDir, "character_packs")
+    }
+    val effectivePackName = if (customization.characterPack == "auto") state.character.pack else customization.characterPack
+    val characterPack = remember(effectivePackName) {
+        if (effectivePackName.isBlank()) null else CharacterPackLoader.load(characterPackRoot, effectivePackName)
+    }
+    val packPlayer = remember(characterPack) { characterPack?.let { CharacterPackPlayer(it) } }
+    var dismissedWatchKey by remember { mutableStateOf<String?>(null) }
     var minuteOfDay by remember { mutableIntStateOf(room.currentMinuteOfDay()) }
     var debugWeather by remember { mutableStateOf<String?>(null) }
     var debugFrozen by remember { mutableStateOf(false) }
@@ -301,6 +339,7 @@ fun ThingScreen(
     val latestBakedLit by rememberUpdatedState(bakedLit)
     val latestBakedNight by rememberUpdatedState(bakedNight)
     val latestSunsetMin by rememberUpdatedState(currentSunsetMin)
+    val latestPackPlayer by rememberUpdatedState(packPlayer)
 
     // Adaptive pixel engine loop: 30 FPS active, ~12.5 FPS thermally throttled, ~1.5 FPS dimmed
     LaunchedEffect(Unit) {
@@ -384,7 +423,13 @@ fun ThingScreen(
             }
             room.drawDynamic(frameBuf, t, brain.env, curTheme, curMin, curRise, curSet)
             room.drawContactShadow(frameBuf, brain.rig)
-            drawCharacter(frameBuf, brain.rig, currentPalette, currentAccessory, t)
+            val activePack = latestPackPlayer
+            if (activePack != null) {
+                val requestedAnim = activePack.animationFor(currentActiveState, brain.env.agentPhase, lyr.reaction?.type)
+                drawCharacterPack(frameBuf, brain.rig, activePack, requestedAnim, t)
+            } else {
+                drawCharacter(frameBuf, brain.rig, currentPalette, currentAccessory, t)
+            }
             room.drawCarry(frameBuf, brain.rig, brain.env)
             room.drawPostGrade(frameBuf, t, brain.env)
 
@@ -409,6 +454,24 @@ fun ThingScreen(
         if (!customization.oledShift) shiftTick = 0
     }
 
+    // Optional looping 8-bit ambient bed, picked from the room's weather and time.
+    val ambientVariant: String? = when {
+        isSleeping -> null
+        currentWeatherCond == "rain" || currentWeatherCond == "storm" -> "rain"
+        minuteOfDay >= 1200 || minuteOfDay < 360 -> "night"
+        else -> "day"
+    }
+    LaunchedEffect(customization.ambientSounds, ambientVariant) {
+        if (customization.ambientSounds && ambientVariant != null) {
+            RetroSfx.startAmbientLoop(ambientVariant)
+        } else {
+            RetroSfx.stopAmbientLoop()
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { RetroSfx.stopAmbientLoop() }
+    }
+
     val oledOffset = when (shiftTick) {
         1 -> IntOffset(2, 0)
         2 -> IntOffset(2, 2)
@@ -431,6 +494,30 @@ fun ThingScreen(
     // Read frameTick so transient speech / idle auto-fade updates smoothly with SceneBrain
     @Suppress("UNUSED_VARIABLE")
     val bubbleSyncTick = frameTick
+    val approvalCard: ApprovalCardData? = if (!shouldDimScreen && customization.previewState == null && connection == ConnectionStatus.CONNECTED) {
+        state.approvals.active.firstOrNull()?.let { a ->
+            ApprovalCardData(
+                key = a.id,
+                id = a.id,
+                source = a.source,
+                project = a.project,
+                tool = a.tool,
+                detail = a.detail,
+                highRisk = a.highRisk,
+                remainingSec = a.remainingSec,
+            )
+        }
+    } else null
+    val watchCard: WatchCardData? = if (!shouldDimScreen && customization.previewState == null && connection == ConnectionStatus.CONNECTED && approvalCard == null) {
+        val toast = state.toast
+        val notif = state.notification
+        when {
+            toast != null -> WatchCardData("toast|${toast.id}", toast.app, toast.title, toast.text, toast.locked)
+            notif != null -> WatchCardData("notif|${notif.app}|${notif.summary}|${notif.body}", notif.app, notif.summary, notif.body, notif.locked)
+            else -> null
+        }
+    } else null
+    val visibleWatchCard = watchCard?.takeIf { it.key != dismissedWatchKey }
     val isUrgentAlertState = activeState in listOf("on_call", "approval_needed", "water_reminder", "teams_notif")
     val showAwayRecapBubble = customization.previewState == null &&
         connection == ConnectionStatus.CONNECTED &&
@@ -439,9 +526,19 @@ fun ThingScreen(
         state.recap.active &&
         !state.recap.summary.isNullOrBlank()
 
+    val bridgeOfflineLabel = if (bridgeLastSeenSec == null) {
+        "Waiting for ADB bridge..."
+    } else {
+        val secs = (System.currentTimeMillis() / 1000L) - bridgeLastSeenSec!!
+        when {
+            secs < 0L || secs < 60L -> "Bridge offline · last seen just now"
+            secs < 3600L -> "Bridge offline · last seen ${secs / 60L}m ago"
+            else -> "Bridge offline · last seen ${secs / 3600L}h ago"
+        }
+    }
     val moodLabel: String? = when {
         customization.previewState != null -> "PREVIEW: ${customization.previewState.uppercase()}"
-        connection != ConnectionStatus.CONNECTED -> "Waiting for ADB bridge..."
+        connection != ConnectionStatus.CONNECTED -> bridgeOfflineLabel
         isUrgentAlertState -> brain.moodTextFor(activeState, state.moodText, currentMediaPlaying) ?: state.moodText
         brain.transientSpeech != null -> brain.transientSpeech
         showAwayRecapBubble -> state.recap.summary
@@ -571,11 +668,55 @@ fun ThingScreen(
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     val latestOnSendCommand by rememberUpdatedState(onSendCommand)
+    val pageWidthPx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
+    val flingPxPerSec = with(LocalDensity.current) { 480.dp.toPx() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black),
+            .background(Color.Black)
+            .pointerInput(shouldDimScreen, isSleeping) {
+                if (shouldDimScreen || isSleeping) return@pointerInput
+                var tracker = VelocityTracker()
+                detectHorizontalDragGestures(
+                    onDragStart = { tracker = VelocityTracker() },
+                    onHorizontalDrag = { change, dragAmount ->
+                        tracker.addPosition(change.uptimeMillis, change.position)
+                        if (pageWidthPx > 0f) {
+                            dashProgress = (dashProgress - dragAmount / pageWidthPx).coerceIn(0f, 1f)
+                        }
+                    },
+                    onDragEnd = {
+                        val vx = tracker.calculateVelocity().x
+                        val open = when {
+                            vx < -flingPxPerSec -> true
+                            vx > flingPxPerSec -> false
+                            else -> dashProgress > 0.4f
+                        }
+                        val target = if (open) 1f else 0f
+                        dashScope.launch {
+                            Animatable(dashProgress).animateTo(target, tween(if (open) 190 else 170)) {
+                                dashProgress = value
+                            }
+                        }
+                    },
+                    onDragCancel = {
+                        val target = if (dashProgress > 0.5f) 1f else 0f
+                        dashScope.launch {
+                            Animatable(dashProgress).animateTo(target, tween(170)) {
+                                dashProgress = value
+                            }
+                        }
+                    },
+                )
+            },
+    ) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                translationX = -dashProgress * size.width * 0.12f
+            },
     ) {
     Box(
         modifier = Modifier
@@ -841,6 +982,39 @@ fun ThingScreen(
             }
         }
 
+        if (dashProgress > 0.001f) {
+            DeskDashboard(
+                state = state,
+                connection = connection,
+                accentColor = palette.accent,
+                isLandscape = isLandscape,
+                onSendCommand = onSendCommand,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationX = (1f - dashProgress) * size.width + dashProgress * size.width * 0.12f
+                    },
+            )
+        }
+
+        if (approvalCard != null) {
+            ApprovalRequestCard(
+                data = approvalCard,
+                accentColor = palette.accent,
+                onDecision = { decision ->
+                    onSendCommand("""{"cmd":"approval_decision","id":"${approvalCard.id}","decision":"$decision"}""")
+                },
+                modifier = Modifier.align(Alignment.Center).padding(16.dp),
+            )
+        } else if (visibleWatchCard != null) {
+            WatchNotificationCard(
+                data = visibleWatchCard,
+                accentColor = palette.accent,
+                onClose = { dismissedWatchKey = visibleWatchCard.key },
+                modifier = Modifier.align(Alignment.Center).padding(16.dp),
+            )
+        }
+
         if (activeState == "approval_needed" || activeState == "water_reminder" || isLedAlert) {
             ApprovalBorderGlow(
                 color = if (isLedAlert) Color(0xFFEF4444) else badgeColor,
@@ -875,6 +1049,7 @@ fun ThingScreen(
         )
     }
     }
+    }
 
     if (showCustomizer) {
         CustomizerSheet(
@@ -887,6 +1062,10 @@ fun ThingScreen(
                 showCustomizer = false
                 showFaceEnrollment = true
             },
+            wifiStatus = wifiStatus,
+            wifiPaired = wifiPaired,
+            onPairWifi = onPairWifi,
+            onUseUsb = onUseUsb,
         )
 
     }

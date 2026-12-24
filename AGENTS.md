@@ -9,16 +9,27 @@
 1. **Python Daemon (`daemon/`)**
    - Polls system telemetry, Antigravity/Codex/FreeBuff agent status, GNOME lock/idle/window state, media, notifications, hydration schedule, away recap, weather, connector mesh health, and background activity.
    - Serves live state over WebSocket on `127.0.0.1:27190` (`daemon/main.py`), including the additive `senses` block (weather wind/WMO/sunrise/sunset, `session_minutes`, `build_fail_streak`, `commits_today`, `activity_35d`, `agent_phase`).
-   - Automatically runs `adb reverse tcp:27190 tcp:27190` and launches the Android app when a device connects (`daemon/adb_bridge.py`).
-   - Exposes a hardened local HTTP endpoint on `127.0.0.1:27191` (`POST /api/v1/alert`, `GET /health`) for remote LED alerts (`daemon/watchers/web_trigger.py`).
+   - Polls Antigravity AI quota every `quota.interval_sec` (default 120 s, `quota.enabled`) by running `agy usage --json` (`daemon/watchers/quota.py`) and exposes the additive `quota` block (`available`, `source`, `groups[].limits[]` with `percent_left`/`resets_at`, `lowest`, and `history`). Weekly snapshots are saved every `quota.snapshot_interval_sec` (default 300 s) to `quota.history_path` (default `~/.local/state/the-thing/quota-history.json`, `quota.history_days` default 8, downsampled to 240 points) for the phone's depletion graph and burn estimate.
+  - Watches MPRIS media over D-Bus (`daemon/watchers/media.py`) with raw `Get`/`GetAll` property calls instead of introspection proxies, because some players (Chromium) answer `Introspect` with an empty `<node />`. Falls back to raw PipeWire audio detection when `media.detect_raw_audio` is enabled.
+   - Automatically runs `adb reverse tcp:27190 tcp:27190` and launches the Android app when a device connects (`daemon/adb_bridge.py`). Optional USB trust (`server.adb_require_trust`, default on): serials live in `~/.config/the-thing/trusted_usb.json`; the first run adopts already-plugged phones, new phones wait as `adb.pending_trust` until trusted (manage with `scripts/adb_trust.py list|trust <serial>|ignore <serial>`).
+   - Exposes a hardened local HTTP endpoint on `127.0.0.1:27191` (`POST /api/v1/alert`, `POST /api/v1/notify`, `GET /health`) for remote LED alerts and short watch-style notifications (`daemon/watchers/web_trigger.py`). `notify` accepts `{title, text, app, seconds, wake}` and queues a transient `toast` in the state payload.
+   - Approval prompts (`daemon/watchers/approvals.py`, `approvals` config): a loopback hook server on `127.0.0.1:27192` accepts Codex/Claude `PermissionRequest` and Antigravity `PreToolUse` payloads. The Antigravity hook matches only `ask_question|ask_permission` (when the agent asks the user something); normal tool calls and file edits follow Antigravity's own permission rules and never trigger a phone card. Unanswered Antigravity hooks answer `{"decision":"allow"}` so they delegate to Antigravity's normal checks instead of blocking (Antigravity is fail-closed)., shows the request as `approvals.active` in the state payload, and returns the phone's decision (`approval_decision` WebSocket command). Fails open (no decision) when no phone is connected, disabled, cap reached, or timeout. Hooks are installed only by the user with `python scripts/install_approval_hooks.py install [--source codex|claude|antigravity|all]` (status/remove supported; backups `.thething.bak`).
+   - Optional Wi-Fi/TLS link (`daemon/watchers/wifi_link.py`, `wifi_link` config): generates a self-signed cert under `~/.config/the-thing/tls/`, serves WSS on `0.0.0.0:27193`, and pairs with a one-time 5-minute code. The phone connects with a pinned certificate fingerprint; links carry `thething://pair?v=1&pc=...&fp=...&port=...&h=...&c=...`. Mint a link with `python scripts/pair_wifi.py` (WebSocket `pairing_code`, loopback only). Tokens are stored hashed in `~/.config/the-thing/wifi-link.json`.
+   - Config-driven rules (`daemon/rules.py`, `rules` list in `config.yaml`): `when` conditions (`primary_state`, `base`, `agent_state`, `agent_source`, `agent_phase`, `screen_locked`, `mic_active`, `media_playing`, `water_active`, `build_status`, `test_status`, `cpu_percent_above`, `cpu_temp_above`, `battery_below`) and `then` actions (`notify`, `buzz`, `reaction`, `led`). Supports `for_sec`, `hold_sec` (default 4 s), `cooldown_sec`, `during` (`HH:MM-HH:MM`), `priority`, and `led` text override while active. Active ids are in `rules.active`.
+   - Privacy: while the laptop is locked (`screen_locked`/suspending), `notification` and `toast` are redacted to a generic “New notification” (with `locked: true`) and `notification_history` is empty.
    - Connects outbound over WSS to the Cloudflare relay (`daemon/watchers/relay_client.py`), reading `RELAY_URL` and `RELAY_TOKEN` from `~/.config/the-thing/relay.env` (or environment variables).
 2. **Android Companion App (`android/`)**
    - Kotlin + Jetpack Compose app (`com.thething.app`, entry `MainActivity.kt`, main UI `ThingScreen.kt`).
    - Renders a `216x100` pixel room and character via `PixelBuffer` / `Room` / `SceneBrain`, with deterministic `WorldClock` / seeded `Rng` primitives and a headless `Room.render(...)` entry point for simulation tests.
    - Room daylight includes a warm ray-cast floor patch that fades in from 09:30, stays anchored to the curtain gap (`[gapX0, gapX1]`) with opaque curtains, sweeps leftward across the tiled floor from 10:00 to 14:00, and fades out over the final 20 minutes by 14:00; cloudy/foggy weather reduces it and rain/storm/snow blocks it. When the laptop is locked (`sleeping`) or ADB is disconnected (and no urgent alert/tap-wake is active), the phone drops to hardware minimum brightness (`0.01f`), pauses room frame rendering at 0 FPS, and shows a centered full-screen 8-bit `HH:MM` Always-On Display with 8-bit essentials (day/date, weather, phone + laptop battery, hydration count, active track/background task) on true black (`#000000`) with a 4-phase rotating sub-pixel dot-matrix mask (0% consecutive-minute OLED pixel overlap); tapping anywhere wakes the sleeping room (closed curtains, off lamp/screens) for 6 seconds.
-   - Plays 8-bit sounds via `RetroSfx.kt`, connects to the daemon WebSocket over ADB reverse (`ThingSocketClient.kt`), and has a debug-only broadcast receiver (`ui/DebugReceiver.kt`) for time, weather, freeze, overlay, and screenshot controls.
+   - Plays 8-bit sounds via `RetroSfx.kt` (including an optional looping ambient bed: rain, night crickets, or a day pad, chosen from weather and local time), connects to the daemon WebSocket over ADB reverse (`ThingSocketClient.kt`), and has a debug-only broadcast receiver (`ui/DebugReceiver.kt`) for time, weather, freeze, overlay, and screenshot controls. The Laptop vitals inspector shows `senses` focus minutes, commits today, build fail streak, the 35-day activity strip, and mic mute state; `agent.completed` reaction speech uses `reaction.data.agent` when present. The disconnected label keeps the last connected time ("last seen Nm ago").
    - Recognized Presence uses ML Kit detection plus an on-device face embedding model in `ui/FacePresenceCamera.kt` / `ui/FaceIdentityRecognizer.kt`. It sends recognition hits and camera-active heartbeats over the existing WebSocket. Tracking can be explicitly paused from Customize, which also offers a local history-clear action. Camera frames and face embeddings stay on the phone. Face setup provides a two-column landscape live preview and temporary sample review; sample images are discarded when setup closes, and confirmed embedding templates are stored locally (multiple variants can be appended for glasses/lighting/angles, matching on max cosine similarity). The daemon classifies `present`, `away` (camera active without a match for 90s), `unknown` (camera unavailable or heartbeat stale after 35s), and `paused`. The daemon persists only state transitions and timestamps in `~/.local/state/the-thing/recognized-presence.jsonl`, retaining 90 days by default; it exposes today's approximate recognized stretches and observed gaps in the phone's Customize panel. Brief recognition gaps are merged into one reported session according to `presence.session_gap_sec`; tracked away state still follows `presence.away_after_sec`. Tune these settings and `presence.state_path` in `config.yaml`.
    - Interactive props: `MESH_MONITOR`, `LAPTOP`, `NOTIFICATIONS`, `HYDRATION`, `LED_BOARD` (tapping `LED_BOARD` during an alert sends `{"cmd":"dismiss_led_alert"}`), `GUITAR`, `CHAI`.
+   - Approval card (`ui/WatchNotificationCard.kt`): shows `approvals.active` with Allow/Deny; high-risk tools need a second tap within 3 s. Sends `{"cmd":"approval_decision","id":...,"decision":"allow"|"deny"|"always"}`.
+   - Watch-style notification card: shows `toast` or `notification` as a centered card; tap expands, auto-closes after 6 s (20 s while expanded); locked cards hide private text.
+  - Desk dashboard (`ui/DashboardScreen.kt`, pure helpers in `ui/DashboardModel.kt`): swipe left on the room to open a full-screen Desk page; swipe right to return. The swipe follows the finger (`dashProgress` 0..1, subtle room parallax) and snaps open/closed on release using drag distance and velocity. Landscape layout is three equal full-height columns with 12 dp gaps: header (Desk, weather, clock); left Antigravity quota card with a model recommendation (or "All models used up") and per-model limits; middle Needs attention (sync problems + exhausted quotas + recent alerts, title count equals item count, hidden when empty), AI agent and Laptop; right Media, Water ("Next reminder tomorrow" after the goal), You. Tapping the quota card opens the weekly depletion graph with linear burn estimates from the snapshot history. Uses one sans-serif font with `tnum` figures, muted card titles, blue bars with amber/red thresholds from `DashThresholds` in `DashboardModel.kt` (disk used 85%, quota left 25%, battery 20%, RAM 80%, CPU 80%). Media titles strip leading "- " and "(N)" counts; durations and MB use `formatDuration`/`formatMb`. "Sync now" only renders if a sync action exists (none in the daemon yet). It closes when the laptop sleeps/locks and keeps the screen awake while open. Debug-only `dashboard_test` modes (`exhausted`, `offline`, `zero`, `longtitle`, `history`, `missing`, `live`) render synthetic states for screenshot checks.
+   - Custom character animation packs (`engine/CharacterPack.kt`): place frames in `Android/data/com.thething.app/files/character_packs/<name>/` as `<anim>_<n>.png` (only `idle` required; `pet.json` optional with `fps`, `anchor`, `anims`, `transitions`). State-to-animation fallbacks live in `resolveCharacterAnimation`. Pick Built-in / Auto (daemon `character.pack`) / a pack in Customize.
+   - Connection section in Customize: paste a `thething://pair...` link to pair over pinned TLS Wi-Fi; USB/ADB reverse is still tried first when plugged in. `ThingSocketClient` manages USB + paired Wi-Fi fallback.
 3. **Cloudflare Worker Relay (`cloudflare-relay/`)**
    - Worker name: `web-trigger-relay` (`https://web-trigger-relay.the-thing-site.workers.dev`).
    - Uses SQLite-backed Durable Object `AlertRelay` (`wrangler.jsonc`, `src/index.js`) for rate limiting (1 req / 60s / IP), 30-minute server-enforced session tokens (`sessions` table, SHA-256 hashed), alert persistence, and WebSocket hibernation/replay to the daemon.
@@ -44,14 +55,23 @@ daemon/
     hydration.py                    # Scheduled water reminders
     gnome.py, antigravity.py, ...   # Telemetry & event watchers
     agents.py                       # Codex rollout + FreeBuff device-ops/SQLite trackers + merge_agent_statuses
+    approvals.py                    # AI approval store, hook HTTP server, hook installers
+    wifi_link.py                    # TLS cert, pairing codes, tokens, pairing link parser
+    quota.py                        # Antigravity AI quota via `agy usage --json`
+  rules.py                          # Config-driven when -> then rules engine
+scripts/install_approval_hooks.py   # Install/remove/status Codex/Claude/Antigravity hooks
+scripts/pair_wifi.py                # Mint a one-time Wi-Fi pairing link from the daemon
+scripts/adb_trust.py                # List/trust/ignore USB phones
 android/                            # Gradle + Kotlin Compose Android project
   app/build.gradle.kts              # Android dependencies, including CameraX camera-view for face setup preview
   app/src/main/java/com/thething/app/engine/WorldClock.kt # Injectable clock and deterministic RNG
   app/src/main/java/com/thething/app/engine/RoomPalette.kt # Named material ramps and hue-shifted shade helper
   app/src/main/java/com/thething/app/engine/StateGrade.kt  # Whole-room dithered state grades, vignette, optional film grain
   app/src/main/java/com/thething/app/engine/PixelFont.kt   # Shared 3x5 marquee/HUD bitmap glyphs
+  app/src/main/java/com/thething/app/engine/CharacterPack.kt # User PNG frame packs, state fallback mapping, transition player
   app/src/main/java/com/thething/app/world/ActorManager.kt # Deterministic ambient actors (bird, moth, plane, lamp flicker)
   app/src/main/java/com/thething/app/ui/PixelHud.kt        # Pixel-snapped Compose panels and text
+  app/src/main/java/com/thething/app/ui/WatchNotificationCard.kt # Watch card + approval card UI
 cloudflare-relay/
   wrangler.jsonc                    # Worker + Durable Object config
   src/index.js                      # Worker fetch handler + AlertRelay DO
@@ -83,6 +103,23 @@ cd /home/surajwork/Coding/misc/the-thing
 ```
 
 `config.yaml` is hot-reloaded for many settings, but **restart `the-thing.service` after editing Python code or watcher defaults** (such as `web_trigger.default_ttl_sec`).
+
+### Approvals, Wi-Fi Pairing & USB Trust
+
+```bash
+# Install AI approval hooks (run once; restart agent sessions afterward)
+.venv/bin/python scripts/install_approval_hooks.py install
+.venv/bin/python scripts/install_approval_hooks.py status
+
+# Mint a one-time Wi-Fi pairing link for the phone (paste in Customize -> Connection)
+.venv/bin/python scripts/pair_wifi.py
+
+# Trust or ignore a new USB phone (new phones hold until trusted)
+.venv/bin/python scripts/adb_trust.py list
+.venv/bin/python scripts/adb_trust.py trust <serial>
+```
+
+Relevant `config.yaml` keys: `approvals.{enabled,host,port,timeout_sec,max_pending}`, `wifi_link.{enabled,host,port,code_ttl_sec,state_path,tls_dir}`, `quota.{enabled,interval_sec,snapshot_interval_sec,history_path,history_days,binary}`, `rules` (list), `character.pack`, `server.adb_require_trust`, `server.adb_auto_trust_initial`, `server.adb_trust_path`. Restart the service after Python changes.
 
 ### Local Relay Credentials
 
@@ -175,6 +212,8 @@ curl -s -w "\nHTTP %{http_code}\n" -X POST \
 
 - `{"cmd": "ping"}`
 - `{"cmd": "dismiss_led_alert"}` / `{"cmd": "dismiss_water"}` / `{"cmd": "dismiss_notif"}` / `{"cmd": "dismiss_recap"}`
+- `{"cmd": "approval_decision", "id": "<id>", "decision": "allow"|"deny"|"always"}`
+- `{"cmd": "pairing_code"}` (loopback only; returns a one-time Wi-Fi pairing link)
 - `{"cmd": "simulate", "state": "water_reminder", "ttl_sec": 6.0}` (pass `null` to clear)
 - `{"cmd": "simulate_event", "event": "build.succeeded"}`
 - `{"cmd": "diagnostics"}`
@@ -194,6 +233,9 @@ adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEB
 adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd screenshot
 adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd clear_time
 adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd clear_weather
+adb shell am broadcast -n com.thething.app/.ui.DebugReceiver -a com.thething.DEBUG --es cmd dashboard_test --es mode exhausted
 ```
+
+`dashboard_test` modes: `exhausted`, `offline`, `zero`, `longtitle`, `history`, `missing`, `live`. `history` adds synthetic quota snapshots for the depletion graph.
 
 The renderer writes `the-thing-debug.png` into app-private files when a screenshot is requested. `clear_time` and `clear_weather` return to live inputs. These commands do not change the daemon WebSocket schema.

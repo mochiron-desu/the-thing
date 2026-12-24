@@ -2,6 +2,7 @@ package com.thething.app.model
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 @Serializable
 data class ThingState(
@@ -25,6 +26,76 @@ data class ThingState(
     val presence: PresenceInfo = PresenceInfo(),
     @SerialName("led_board") val ledBoard: LedBoardInfo = LedBoardInfo(),
     val senses: SensesInfo = SensesInfo(),
+    val approvals: ApprovalsInfo = ApprovalsInfo(),
+    val quota: QuotaInfo = QuotaInfo(),
+    val toast: ToastInfo? = null,
+)
+
+@Serializable
+data class QuotaInfo(
+    val available: Boolean = false,
+    val source: String = "antigravity",
+    val groups: List<QuotaGroup> = emptyList(),
+    val lowest: QuotaLowest? = null,
+    @SerialName("updated_at") val updatedAt: Double? = null,
+    val history: List<QuotaSnapshot> = emptyList(),
+)
+
+@Serializable
+data class QuotaSnapshot(
+    val ts: Double = 0.0,
+    val values: Map<String, Float> = emptyMap(),
+)
+
+@Serializable
+data class QuotaGroup(
+    val name: String = "",
+    val limits: List<QuotaLimit> = emptyList(),
+)
+
+@Serializable
+data class QuotaLimit(
+    val label: String = "",
+    @SerialName("percent_left") val percentLeft: Int = 0,
+    @SerialName("resets_at") val resetsAt: String? = null,
+    val window: String = "",
+)
+
+@Serializable
+data class QuotaLowest(
+    @SerialName("percent_left") val percentLeft: Int = 0,
+    val group: String = "",
+    val label: String = "",
+)
+
+@Serializable
+data class ApprovalsInfo(
+    val active: List<ApprovalItem> = emptyList(),
+    val count: Int = 0,
+)
+
+@Serializable
+data class ApprovalItem(
+    val id: String = "",
+    val source: String = "",
+    val project: String = "",
+    val tool: String = "",
+    val detail: String = "",
+    @SerialName("high_risk") val highRisk: Boolean = false,
+    @SerialName("created_at") val createdAt: Double = 0.0,
+    @SerialName("expires_at") val expiresAt: Double = 0.0,
+    @SerialName("remaining_sec") val remainingSec: Double = 0.0,
+)
+
+@Serializable
+data class ToastInfo(
+    val id: String = "",
+    val app: String = "The Thing",
+    val title: String = "Notification",
+    val text: String = "",
+    val wake: Boolean = false,
+    @SerialName("expires_at") val expiresAt: Double = 0.0,
+    val locked: Boolean = false,
 )
 
 @Serializable
@@ -167,6 +238,7 @@ data class TelemetryInfo(
     @SerialName("build_status") val buildStatus: String = "idle",
     @SerialName("test_status") val testStatus: String = "idle",
     @SerialName("adb_devices") val adbDevices: Int = 0,
+    @SerialName("energy_rate_w") val energyRateW: Float? = null,
 )
 
 @Serializable
@@ -190,6 +262,7 @@ data class ObjectLayers(
     @SerialName("second_monitor") val secondMonitor: Boolean = false,
     @SerialName("charging_led") val chargingLed: Boolean = false,
     @SerialName("battery_low") val batteryLow: Boolean = false,
+    @SerialName("mic_muted") val micMuted: Boolean = false,
 )
 
 @Serializable
@@ -204,6 +277,7 @@ data class ReactionInfo(
     val id: String = "",
     val type: String = "",
     val source: String = "",
+    val data: JsonObject? = null,
 )
 
 @Serializable
@@ -224,6 +298,7 @@ data class CharacterInfo(
     val name: String = "The Thing",
     val palette: String = "cyber_mint",
     val accessory: String = "none",
+    val pack: String = "",
 )
 
 @Serializable
@@ -250,6 +325,7 @@ data class NotificationInfo(
     val summary: String = "",
     val body: String = "",
     @SerialName("is_teams") val isTeams: Boolean = false,
+    val locked: Boolean = false,
 )
 
 @Serializable
@@ -280,4 +356,5 @@ data class ThingCustomization(
     val ambientSounds: Boolean = false,
     val faceTrackingEnabled: Boolean = true,
     val previewState: String? = null, // null = live from laptop
+    val characterPack: String = "", // "" = built-in, "auto" = daemon character.pack, else pack folder name
 )

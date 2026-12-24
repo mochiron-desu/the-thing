@@ -404,6 +404,37 @@ private fun LaptopVitalsPanel(
         }
         KeyValueRow(agyLabel, agySummary, if (state.antigravity.state == "approval_needed") Color(0xFFF59E0B) else Color(0xFF4ADE80))
         KeyValueRow("Git / Build", "$gitInfo  |  build: ${state.telemetry.buildStatus}")
+
+        val senses = state.senses
+        val focusText = when {
+            senses.sessionMinutes >= 60f -> "${(senses.sessionMinutes / 60f).roundToInt()}h ${(senses.sessionMinutes % 60f).roundToInt()}m"
+            else -> "${senses.sessionMinutes.roundToInt()}m"
+        }
+        val commitWord = if (senses.commitsToday == 1) "commit" else "commits"
+        val streakText = if (senses.buildFailStreak > 0) "  |  ${senses.buildFailStreak} failed builds in a row" else ""
+        KeyValueRow("Today", "$focusText focused  |  ${senses.commitsToday} $commitWord$streakText")
+        KeyValueRow("Activity 35d", activitySparkline(senses.activity35d))
+        val micText = when {
+            state.layers.objects.micMuted -> "Muted"
+            state.system.micActive -> "Live"
+            else -> "Off"
+        }
+        KeyValueRow("Mic", micText, if (state.system.micActive && !state.layers.objects.micMuted) Color(0xFFF87171) else Color(0xFFE2E8F0))
+    }
+}
+
+/** Compact 35-day commit activity strip using block glyphs. */
+private fun activitySparkline(values: List<Int>): String {
+    if (values.isEmpty()) return "No history yet"
+    val glyphs = listOf("·", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
+    val peak = max(1, values.max())
+    return values.joinToString("") { v ->
+        if (v <= 0) {
+            glyphs[0]
+        } else {
+            val level = ((v.toFloat() / peak) * (glyphs.size - 1)).roundToInt().coerceIn(1, glyphs.size - 1)
+            glyphs[level]
+        }
     }
 }
 
