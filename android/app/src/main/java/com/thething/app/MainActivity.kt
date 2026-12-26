@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
             filmGrain = prefs.getBoolean("filmGrain", false),
             ambientSounds = prefs.getBoolean("ambientSounds", false),
             faceTrackingEnabled = prefs.getBoolean("faceTrackingEnabled", true),
+            awayGuardEnabled = prefs.getBoolean("awayGuardEnabled", true),
             characterPack = prefs.getString("characterPack", "") ?: "",
         )
 
@@ -61,6 +62,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val state by socketClient.state.collectAsState()
             val connection by socketClient.connection.collectAsState()
+            val cameraSignal by socketClient.cameraSignal.collectAsState()
             var customization by remember { mutableStateOf(initialCustom) }
             var sleepDimmed by remember { mutableStateOf(false) }
             var wifiPaired by remember { mutableStateOf(hasWifi) }
@@ -102,10 +104,13 @@ class MainActivity : ComponentActivity() {
                         .putBoolean("filmGrain", updated.filmGrain)
                         .putBoolean("ambientSounds", updated.ambientSounds)
                         .putBoolean("faceTrackingEnabled", updated.faceTrackingEnabled)
+                        .putBoolean("awayGuardEnabled", updated.awayGuardEnabled)
                         .putString("characterPack", updated.characterPack)
                         .apply()
                 },
                 onSendCommand = { json -> socketClient.sendJson(json) },
+                cameraSignal = cameraSignal,
+                onSendBytes = { frame -> socketClient.sendBytes(frame) },
                 wifiStatus = wifiStatus,
                 wifiPaired = wifiPaired,
                 onPairWifi = { link ->

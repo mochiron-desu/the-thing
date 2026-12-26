@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Debug-only broadcast controls; never merged into release builds. -->
+    <application>
+        <receiver
+            android:name=".ui.DebugReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.thething.DEBUG" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

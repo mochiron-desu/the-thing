@@ -104,6 +104,10 @@ import com.thething.app.model.ConnectionStatus
 import com.thething.app.model.RecapInfo
 import com.thething.app.model.ThingCustomization
 import com.thething.app.model.ThingState
+import com.thething.app.net.CameraStreamFrames
+import com.thething.app.net.LatestMachineStatus
+import com.thething.app.net.PhotoRequests
+import org.json.JSONObject
 import androidx.compose.animation.core.Animatable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -127,19 +131,212 @@ fun ThingScreen(
     wifiPaired: Boolean = false,
     onPairWifi: (String) -> Unit = {},
     onUseUsb: () -> Unit = {},
+    cameraSignal: JSONObject? = null,
+    onSendBytes: (ByteArray) -> Unit = {},
 ) {
     val context = LocalContext.current
+    LaunchedEffect(state, connection, customization.awayGuardEnabled) {
+        LatestMachineStatus.update(state, connection, customization.awayGuardEnabled)
+    }
     var showFaceEnrollment by remember { mutableStateOf(false) }
+    val sendGuardEvent: (String, String) -> Unit = { eventType, payloadJson ->
+        runCatching {
+            val obj = JSONObject()
+                .put("cmd", "guard_event")
+                .put("event_type", eventType)
+                .put("timestamp", System.currentTimeMillis() / 1000.0)
+            val payload = JSONObject(payloadJson)
+            for (key in payload.keys()) obj.put(key, payload.get(key))
+            onSendCommand(obj.toString())
+        }
+    }
+    val handledPhoneCommands = remember { mutableSetOf<String>() }
+    val prefs = remember { context.getSharedPreferences("the_thing_prefs", Context.MODE_PRIVATE) }
+    var streamSession by remember { mutableStateOf<String?>(null) }
+    var streamEndsAt by remember { mutableStateOf(0L) }
+    var streamConsentMode by remember { mutableStateOf(prefs.getString("streamConsentMode", "ask") ?: "ask") }
+    var pendingConsent by remember { mutableStateOf<JSONObject?>(null) }
+    var consentRemaining by remember { mutableIntStateOf(0) }
+    val latestOnSendBytes by rememberUpdatedState(onSendBytes)
+    DisposableEffect(Unit) {
+        CameraStreamFrames.sender = { frame -> latestOnSendBytes(frame) }
+        onDispose {
+            CameraStreamFrames.sender = null
+            CameraStreamFrames.sessionId = null
+        }
+    }
+    fun replyStreamConsent(sessionId: String, allow: Boolean) {
+        pendingConsent = null
+        onSendCommand(
+            JSONObject().put("cmd", "stream_consent").put("session_id", sessionId)
+                .put("allow", allow).toString()
+        )
+    }
+    fun stopLocalStream() {
+        val sid = streamSession
+        CameraStreamFrames.sessionId = null
+        streamSession = null
+        streamEndsAt = 0L
+        if (sid != null) {
+            onSendCommand(
+                JSONObject().put("cmd", "stream_stop").put("session_id", sid)
+                    .put("reason", "stopped_local").toString()
+            )
+        }
+    }
+    LaunchedEffect(streamConsentMode, connection) {
+        if (connection == ConnectionStatus.CONNECTED) {
+            onSendCommand(
+                JSONObject().put("cmd", "stream_settings").put("consent_mode", streamConsentMode).toString()
+            )
+        }
+    }
+    LaunchedEffect(cameraSignal) {
+        val signal = cameraSignal ?: return@LaunchedEffect
+        val type = signal.optString("type")
+        val sid = signal.optString("session_id")
+        when (type) {
+            "camera_stream_request" -> {
+                if (sid.isBlank()) return@LaunchedEffect
+                val awayArmed = signal.optBoolean("away_armed", false)
+                val allow = when {
+                    streamSession != null -> false
+                    streamConsentMode == "never" -> false
+                    awayArmed -> true
+                    streamConsentMode == "always" -> true
+                    else -> null
+                }
+                if (allow == null) {
+                    pendingConsent = signal
+                    consentRemaining = signal.optInt("timeout_sec", 20).coerceIn(5, 60)
+                } else {
+                    replyStreamConsent(sid, allow)
+                }
+            }
+            "camera_stream_start" -> {
+                if (sid.isNotBlank()) {
+                    streamSession = sid
+                    CameraStreamFrames.sessionId = sid
+                    streamEndsAt = System.currentTimeMillis() + 180_000L
+                }
+            }
+            "camera_stream_stop" -> {
+                if (streamSession != null && (sid.isBlank() || sid == streamSession)) {
+                    CameraStreamFrames.sessionId = null
+                    streamSession = null
+                    streamEndsAt = 0L
+                }
+            }
+            "stream_error" -> {
+                CameraStreamFrames.sessionId = null
+                streamSession = null
+                streamEndsAt = 0L
+            }
+        }
+    }
+    LaunchedEffect(pendingConsent) {
+        val pending = pendingConsent ?: return@LaunchedEffect
+        val sid = pending.optString("session_id")
+        var remaining = consentRemaining
+        while (remaining > 0 && pendingConsent === pending) {
+            delay(1_000L)
+            remaining -= 1
+            consentRemaining = remaining
+        }
+        if (pendingConsent === pending && remaining <= 0) {
+            replyStreamConsent(sid, false)
+        }
+    }
+    LaunchedEffect(streamSession) {
+        val sid = streamSession ?: return@LaunchedEffect
+        while (streamSession == sid && System.currentTimeMillis() < streamEndsAt) {
+            delay(1_000L)
+        }
+        if (streamSession == sid) stopLocalStream()
+    }
+    var lastAppliedAwayVersion by remember { mutableIntStateOf(0) }
+    var remoteAwayArmed by remember { mutableStateOf(state.unifiedAway?.desiredArmed == true) }
+    var lastAwayGuardState by remember { mutableStateOf(customization.awayGuardEnabled) }
     FacePresenceCamera(
-        enabled = connection == ConnectionStatus.CONNECTED && !state.system.screenLocked && customization.previewState == null,
+        enabled = customization.previewState == null,
         trackingPaused = !customization.faceTrackingEnabled,
+        monitorArmed = remoteAwayArmed || (
+            customization.awayGuardEnabled && (
+                state.system.screenLocked ||
+                    state.presence.state == "away" ||
+                    (connection != ConnectionStatus.CONNECTED && customization.previewState == null)
+                )
+            ),
+        streamRequested = streamSession != null,
         enrollmentDialogOpen = showFaceEnrollment,
         onEnrollmentDialogClose = { showFaceEnrollment = false },
         onFaceRecognized = { onSendCommand("""{"cmd":"face_presence","present":true}""") },
         onTrackingState = { cameraState ->
             onSendCommand("""{"cmd":"presence_tracking","state":"$cameraState"}""")
         },
+        onSnapshot = { requestId, jpegBase64, caption, kind ->
+            runCatching {
+                val obj = JSONObject()
+                    .put("cmd", "guard_snapshot")
+                    .put("jpeg_b64", jpegBase64)
+                    .put("caption", caption)
+                    .put("kind", kind)
+                    .put("captured_at", System.currentTimeMillis() / 1000.0)
+                if (!requestId.isNullOrBlank()) obj.put("request_id", requestId)
+                onSendCommand(obj.toString())
+            }
+        },
+        onGuardEvent = { eventType, payloadJson -> sendGuardEvent(eventType, payloadJson) },
     )
+    LaunchedEffect(state.phoneCommand?.id) {
+        val cmd = state.phoneCommand ?: return@LaunchedEffect
+        if (cmd.id.isBlank() || cmd.type.isBlank() || !handledPhoneCommands.add(cmd.id)) return@LaunchedEffect
+        when (cmd.type) {
+            "photo_request" -> {
+                PhotoRequests.request(cmd.requestId, cmd.incidentId, "connector_request")
+                onSendCommand(
+                    JSONObject().put("cmd", "phone_command_ack").put("id", cmd.id)
+                        .put("ok", true).put("detail", "photo capture queued").toString()
+                )
+            }
+            "away_guard" -> {
+                val armed = cmd.armed ?: true
+                remoteAwayArmed = armed
+                onSendCommand(
+                    JSONObject().put("cmd", "phone_command_ack").put("id", cmd.id)
+                        .put("ok", true).put("detail", if (armed) "away guard force-armed" else "away guard following local policy").toString()
+                )
+            }
+            "recognition_feedback" -> {
+                val result = runCatching {
+                    FaceIdentityRecognizer(context).use { recognizer ->
+                        recognizer.applyFeedback(cmd.feedbackId ?: "", cmd.frameId, cmd.action ?: "", cmd.trackId)
+                    }
+                }.getOrElse { Pair(false, it.message ?: "face feedback failed") }
+                onSendCommand(
+                    JSONObject().put("cmd", "phone_command_ack").put("id", cmd.id)
+                        .put("ok", result.first).put("detail", result.second).toString()
+                )
+            }
+            else -> onSendCommand(
+                JSONObject().put("cmd", "phone_command_ack").put("id", cmd.id)
+                    .put("ok", false).put("detail", "unsupported command").toString()
+            )
+        }
+    }
+    LaunchedEffect(state.unifiedAway?.version, state.unifiedAway?.desiredArmed) {
+        val unified = state.unifiedAway ?: return@LaunchedEffect
+        if (unified.version > lastAppliedAwayVersion) {
+            lastAppliedAwayVersion = unified.version
+            remoteAwayArmed = unified.desiredArmed
+        }
+    }
+    LaunchedEffect(customization.awayGuardEnabled) {
+        if (customization.awayGuardEnabled != lastAwayGuardState) {
+            lastAwayGuardState = customization.awayGuardEnabled
+            sendGuardEvent(if (customization.awayGuardEnabled) "away_armed" else "away_disarmed", "{}")
+        }
+    }
     var showCustomizer by remember { mutableStateOf(false) }
     // 0f = room, 1f = desk dashboard. Follows the finger while dragging.
     var dashProgress by remember { mutableFloatStateOf(0f) }
@@ -711,6 +908,93 @@ fun ThingScreen(
                 )
             },
     ) {
+    // On-screen live camera broadcast indicator + local stop control.
+    val activeStream = streamSession
+    if (activeStream != null) {
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 28.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(Color(0xCC1A0000))
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("● LIVE", color = Color(0xFFFF3B30), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Spacer(Modifier.width(12.dp))
+            Text("LapDeck viewing", color = Color.White, fontSize = 12.sp)
+            Spacer(Modifier.width(12.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFFFF3B30))
+                    .clickable { stopLocalStream() }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text("Stop", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            }
+        }
+    }
+    val consentRequest = pendingConsent
+    if (consentRequest != null) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 84.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xEE101010))
+                .padding(16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text("LapDeck wants to view the camera", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+            Text("Allow for up to 180s · ${consentRemaining}s", color = Color(0xFFB0B0B0), fontSize = 12.sp)
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF2E7D32))
+                        .clickable { replyStreamConsent(consentRequest.optString("session_id"), true) }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text("Allow", color = Color.White, fontSize = 12.sp)
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF424242))
+                        .clickable { replyStreamConsent(consentRequest.optString("session_id"), false) }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text("Deny", color = Color.White, fontSize = 12.sp)
+                }
+            }
+        }
+    }
+    // Local unlocked-state consent toggle: Ask (default) / Always / Never.
+    Box(
+        modifier = Modifier
+            .align(Alignment.BottomEnd)
+            .padding(10.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0x88101010))
+            .clickable {
+                val next = when (streamConsentMode) {
+                    "ask" -> "always"
+                    "always" -> "never"
+                    else -> "ask"
+                }
+                streamConsentMode = next
+                prefs.edit().putString("streamConsentMode", next).apply()
+            }
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+    ) {
+        Text(
+            "Cam: ${streamConsentMode.replaceFirstChar { it.uppercase() }}",
+            color = Color(0xFFB0B0B0),
+            fontSize = 10.sp,
+        )
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()

@@ -8,6 +8,7 @@ import signal
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Set
+from urllib.parse import parse_qs, urlparse
 
 import websockets
 from websockets.asyncio.server import ServerConnection
@@ -19,7 +20,9 @@ from daemon.events import CapabilityRegistry, EventBus, NormalizedEvent
 from daemon.presence import RecognizedPresenceTracker
 from daemon.recap import AwayRecapTracker
 from daemon.rules import RuleEngine
+from daemon.security_bridge import SecurityBridge
 from daemon.state_engine import LayeredStateResolver
+from daemon.stream_gateway import StreamGateway
 from daemon.telemetry import TelemetrySnapshot
 from daemon.watchers.agents import inspect_codex, inspect_freebuff, merge_agent_statuses
 from daemon.watchers.antigravity import AntigravityStatus, inspect_antigravity, map_agent_phase
@@ -163,6 +166,33 @@ class TheThingDaemon:
             poll_sec=float(conn_cfg.get("poll_sec", 10.0)),
         )
 
+        sb_cfg = self.cfg.data.get("security_bridge", {})
+        self.security_bridge = SecurityBridge(
+            host=str(sb_cfg.get("host", "127.0.0.1")),
+            port=int(sb_cfg.get("port", 27194)),
+            connector_url=str(sb_cfg.get("connector_url", "http://127.0.0.1:8765")),
+            devices_path=Path(str(sb_cfg.get("devices_path", "/home/surajwork/Coding/misc/telegram-antigravity-connector/.mesh_devices.json"))),
+            device_id=str(sb_cfg.get("device_id", "the-thing")),
+            outbox_path=Path(str(sb_cfg.get("outbox_path", "~/.local/state/the-thing/security_outbox.jsonl"))),
+            ack_timeout_sec=float(sb_cfg.get("ack_timeout_sec", 2.5)),
+            poll_sec=float(sb_cfg.get("poll_sec", 5.0)),
+            connector_secret_path=Path(str(sb_cfg.get("connector_secret_path", "/home/surajwork/Coding/misc/telegram-antigravity-connector/.peer_secret"))),
+        )
+        self._security_bridge_enabled = bool(sb_cfg.get("enabled", True))
+        self.caps.register_collector("security_bridge", enabled=self._security_bridge_enabled)
+        self._stream_enabled = bool(sb_cfg.get("stream_enabled", True))
+        self.stream_gateway = StreamGateway(
+            devices_path=self.security_bridge.devices_path,
+            device_id=str(sb_cfg.get("device_id", "the-thing")),
+            connector_url=str(sb_cfg.get("connector_url", "http://127.0.0.1:8765")),
+            connector_secret_path=self.security_bridge.connector_secret_path,
+            connect_ttl_sec=float(sb_cfg.get("stream_connect_ttl_sec", 60.0)),
+            max_duration_sec=float(sb_cfg.get("stream_max_duration_sec", 180.0)),
+            consent_timeout_sec=float(sb_cfg.get("stream_consent_timeout_sec", 20.0)),
+            on_phone_stop=self._stop_phone_stream,
+        )
+        self._stream_consent_waiters: Dict[str, asyncio.Future] = {}
+        self._stream_hb_ts = 0.0
         appr_cfg = self.cfg.data.get("approvals", {})
         self.approvals = ApprovalStore(
             timeout_sec=float(appr_cfg.get("timeout_sec", 120.0)),
@@ -241,7 +271,16 @@ class TheThingDaemon:
         await self._serve_client(ws)
 
     async def handle_wifi_client(self, ws: ServerConnection) -> None:
-        """TLS WebSocket connection: first message must pair with a code or authenticate with a token."""
+        """TLS WebSocket connection: first message must pair with a code or authenticate with a token.
+
+        Stream viewers (lap-deck) connect to /stream?ticket=... and are routed before the JSON handshake.
+        """
+        request = getattr(ws, "request", None)
+        raw_path = str(getattr(request, "path", "") or "")
+        parsed_path = urlparse(raw_path)
+        if parsed_path.path == "/stream":
+            await self._handle_stream_viewer(ws, parse_qs(parsed_path.query))
+            return
         try:
             raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
             msg = json.loads(raw)
@@ -288,8 +327,14 @@ class TheThingDaemon:
         finally:
             self.clients.discard(ws)
             log.info("Phone disconnected (%d total)", len(self.clients))
+            if not self.clients and self.stream_gateway.is_active:
+                await self.stream_gateway.close_session("watcher_offline")
 
     async def _handle_command(self, ws: ServerConnection, raw: str | bytes) -> None:
+        if isinstance(raw, (bytes, bytearray)):
+            # Binary camera frames go straight to the active viewer; no JSON parsing or outbox/log writes.
+            self.stream_gateway.push_frame(bytes(raw))
+            return
         try:
             msg = json.loads(raw)
         except Exception:
@@ -356,6 +401,49 @@ class TheThingDaemon:
                 self.presence.tracking_status(camera_state)
                 if previous_presence != self.presence.state:
                     log.info("Recognized presence state: %s (%s)", self.presence.state, self.presence.reason)
+        elif cmd == "guard_event":
+            event_payload = {k: v for k, v in msg.items() if k != "cmd"}
+            result = await asyncio.to_thread(self.security_bridge.handle_guard_event, event_payload)
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "guard_ack",
+                        "event_id": result.get("event_id"),
+                        "incident_id": result.get("incident_id"),
+                        "ok": bool(result.get("ok")),
+                        "detail": result.get("detail"),
+                    }
+                )
+            )
+        elif cmd == "guard_snapshot":
+            snapshot_payload = {k: v for k, v in msg.items() if k != "cmd"}
+            result = await asyncio.to_thread(self.security_bridge.handle_guard_snapshot, snapshot_payload)
+            await ws.send(
+                json.dumps(
+                    {"type": "guard_snapshot_ack", "ok": bool(result.get("ok")), "detail": result.get("detail")}
+                )
+            )
+        elif cmd == "stream_consent":
+            sid = str(msg.get("session_id") or "")
+            fut = self._stream_consent_waiters.get(sid)
+            if fut is not None and not fut.done():
+                fut.set_result(bool(msg.get("allow")))
+                log.info("Stream consent decision: allow=%s", bool(msg.get("allow")))
+        elif cmd == "stream_stop":
+            sid = str(msg.get("session_id") or "")
+            if self.stream_gateway.is_active and (not sid or self.stream_gateway.active_session_id == sid):
+                await self.stream_gateway.close_session(str(msg.get("reason") or "stopped_local"))
+        elif cmd == "stream_settings":
+            mode = str(msg.get("consent_mode") or "").strip().lower()
+            if mode in ("always", "ask", "never"):
+                self.stream_gateway.consent_mode = mode
+        elif cmd == "phone_command_ack":
+            result = self.security_bridge.handle_phone_ack(
+                str(msg.get("id") or ""), bool(msg.get("ok", True)), str(msg.get("detail") or "")
+            )
+            await ws.send(
+                json.dumps({"type": "phone_command_ack_result", "id": msg.get("id"), "ok": bool(result.get("ok"))})
+            )
         elif cmd == "diagnostics":
             now = time.time()
             await ws.send(
@@ -401,6 +489,116 @@ class TheThingDaemon:
         elif cmd == "simulate_event":
             ev_type = str(msg.get("event", "build.succeeded"))
             self.bus.emit(NormalizedEvent(ev_type, "simulator", msg.get("data") or {}, priority=90, ttl_sec=5.0))
+
+    async def _phone_broadcast(self, payload: Dict[str, Any]) -> None:
+        if not self.clients:
+            return
+        text = json.dumps(payload)
+        dead: list[ServerConnection] = []
+        for ws in list(self.clients):
+            try:
+                await ws.send(text)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.clients.discard(ws)
+
+    async def _stop_phone_stream(self, reason: str, session_id: str) -> None:
+        await self._phone_broadcast(
+            {"type": "camera_stream_stop", "session_id": session_id, "reason": reason}
+        )
+
+    async def _handle_stream_viewer(self, ws: ServerConnection, query: Dict[str, list]) -> None:
+        """Accept one ticket-authenticated viewer and coordinate phone consent + forwarding."""
+        ticket = (query.get("ticket") or [""])[0]
+        result = await asyncio.to_thread(self.stream_gateway.validate_and_consume, ticket)
+        if not result.get("ok"):
+            code = str(result.get("error") or "ticket_invalid")
+            log.warning("Stream rejected: %s", code)
+            try:
+                await ws.send(json.dumps({"type": "stream_error", "error": code}))
+            except Exception:
+                pass
+            await ws.close(4403, code[:120])
+            return
+        if not self._stream_enabled or not self.clients:
+            reason = "stream_disabled" if not self._stream_enabled else "watcher_offline"
+            self.stream_gateway.report_stop(result["ticket_id"], reason)
+            try:
+                await ws.send(json.dumps({"type": "stream_error", "error": reason}))
+            except Exception:
+                pass
+            await ws.close(4401, reason)
+            return
+        if not await self.stream_gateway.open_session(ws, result):
+            self.stream_gateway.report_stop(result["ticket_id"], "stream_busy")
+            try:
+                await ws.send(json.dumps({"type": "stream_error", "error": "stream_busy"}))
+            except Exception:
+                pass
+            await ws.close(4409, "stream_busy")
+            return
+        session_id = result["session_id"]
+        watcher = asyncio.create_task(self._watch_stream_viewer(ws))
+        try:
+            away = self.security_bridge.unified_away_payload()
+            await self._phone_broadcast(
+                {
+                    "type": "camera_stream_request",
+                    "session_id": session_id,
+                    "ticket_id": result["ticket_id"],
+                    "away_armed": bool(away.get("armed")),
+                    "timeout_sec": int(self.stream_gateway.consent_timeout_sec),
+                }
+            )
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future = loop.create_future()
+            self._stream_consent_waiters[session_id] = fut
+            try:
+                allowed = await asyncio.wait_for(fut, timeout=self.stream_gateway.consent_timeout_sec)
+            except asyncio.TimeoutError:
+                allowed = False
+            finally:
+                self._stream_consent_waiters.pop(session_id, None)
+            if not allowed:
+                await self.stream_gateway.close_session("consent_required")
+                return
+            if not self.stream_gateway.is_active:
+                return
+            await self._phone_broadcast({"type": "camera_stream_start", "session_id": session_id})
+            try:
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "stream_started",
+                            "session_id": session_id,
+                            "max_duration_sec": int(result.get("max_duration_sec") or 180),
+                        }
+                    )
+                )
+            except Exception:
+                pass
+            await self.stream_gateway.wait_closed()
+        finally:
+            watcher.cancel()
+            if self.stream_gateway.is_active and self.stream_gateway.active_session_id == session_id:
+                await self.stream_gateway.close_session("viewer_disconnected")
+
+    async def _watch_stream_viewer(self, ws: ServerConnection) -> None:
+        try:
+            async for raw in ws:
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                if msg.get("cmd") == "stop" or msg.get("type") == "stop":
+                    await self.stream_gateway.close_session("stopped_remote")
+                    return
+        except Exception:
+            pass
+        await self.stream_gateway.close_session("viewer_disconnected")
 
     async def broadcast(self, payload_json: str) -> None:
         if not self.clients:
@@ -730,6 +928,11 @@ class TheThingDaemon:
                 quota=quota_snapshot,
             )
 
+            if self._security_bridge_enabled:
+                payload["phone_command"] = self.security_bridge.next_command()
+                payload["unified_away"] = self.security_bridge.unified_away_payload()
+                payload["machine_context"] = self.security_bridge.machine_context_payload()
+
             if self._sim_override and time.time() < self._sim_until:
                 payload["primary_state"] = self._sim_override
                 payload["mood_text"] = f"Simulated: {self._sim_override}"
@@ -742,6 +945,17 @@ class TheThingDaemon:
                 self._last_sent_fingerprint = fp
                 self._last_sent_ts = now
                 await self.broadcast(encoded)
+
+            if self._security_bridge_enabled and (now - self._stream_hb_ts) >= 5.0:
+                self._stream_hb_ts = now
+                away_state = self.security_bridge.unified_away_payload()
+                status = {
+                    "version": 1,
+                    "away_armed": bool(away_state.get("armed")),
+                    "cert_fp": self.wifi_link.fingerprint,
+                    "port": self.wifi_link.port,
+                }
+                asyncio.create_task(asyncio.to_thread(self.stream_gateway.heartbeat, status))
 
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.cfg.poll_interval)
@@ -771,6 +985,11 @@ class TheThingDaemon:
             self.fs_watcher.start()
         if self.cfg.data.get("connector", {}).get("enabled", True):
             self.connector.start()
+        if self._security_bridge_enabled:
+            try:
+                await self.security_bridge.start()
+            except Exception as exc:
+                log.warning("Security bridge failed to start: %s", exc)
         if self.cfg.data.get("web_trigger", {}).get("enabled", True):
             self.web_trigger.start()
         if self.approvals.enabled:
@@ -817,6 +1036,7 @@ class TheThingDaemon:
             self.dev_hooks.stop(),
             self.fs_watcher.stop(),
             self.connector.stop(),
+            self.security_bridge.stop(),
             self.web_trigger.stop(),
             self.relay_client.stop(),
             return_exceptions=True,

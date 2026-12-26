@@ -21,6 +21,8 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -70,6 +72,10 @@ class ThingSocketClient(
     private val _wifiStatus = MutableStateFlow<String?>(null)
     val wifiStatus: StateFlow<String?> = _wifiStatus.asStateFlow()
 
+    /** Latest server-initiated camera stream control signal (request/start/stop/error). */
+    private val _cameraSignal = MutableStateFlow<JSONObject?>(null)
+    val cameraSignal: StateFlow<JSONObject?> = _cameraSignal.asStateFlow()
+
     private var socket: WebSocket? = null
     private var connectJob: Job? = null
     @Volatile private var wifi: WifiConfig? = null
@@ -97,6 +103,9 @@ class ThingSocketClient(
     fun sendJson(payload: String) {
         socket?.send(payload)
     }
+
+    /** Send a binary camera frame (RAM-only) to the paired daemon. */
+    fun sendBytes(frame: ByteArray): Boolean = socket?.send(frame.toByteString()) ?: false
 
     /** Apply (or clear) a paired Wi-Fi link. USB stays the first choice when the cable is attached. */
     fun setWifiConfig(config: WifiConfig?) {
@@ -276,8 +285,18 @@ class ThingSocketClient(
                 _connection.value = ConnectionStatus.CONNECTED
             }
 
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                // Binary frames are only sent phone -> daemon; ignore any inbound binary.
+            }
+
             override fun onMessage(webSocket: WebSocket, text: String) {
                 try {
+                    if (text.contains("camera_stream_") || text.contains("stream_error")) {
+                        val signal = JSONObject(text)
+                        if (signal.optString("type") in setOf("camera_stream_request", "camera_stream_start", "camera_stream_stop", "stream_error")) {
+                            _cameraSignal.value = signal
+                        }
+                    }
                     if (text.contains("\"type\":\"state\"")) {
                         val parsed = json.decodeFromString<ThingState>(text)
                         _state.value = parsed

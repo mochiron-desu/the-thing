@@ -32,6 +32,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -49,10 +50,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.thething.app.engine.CharacterPackLoader
 import com.thething.app.model.ThingCustomization
+import com.thething.app.net.TelegramNotifier
 import com.thething.app.model.PresenceInfo
 import java.io.File
 import java.text.SimpleDateFormat
@@ -216,6 +220,8 @@ private fun CustomizerContent(
         TextButton(onClick = onClearPresenceHistory, modifier = Modifier.fillMaxWidth()) {
             Text("Clear recognized presence history", fontFamily = FontFamily.Monospace)
         }
+
+        TelegramAwayGuardSection(customization, onUpdate)
 
         // Connection (Wi-Fi pairing / USB)
         SectionLabel("Connection")
@@ -405,6 +411,188 @@ private fun CustomizerContent(
 
         Spacer(Modifier.height(8.dp))
     }
+}
+
+@Composable
+private fun TelegramAwayGuardSection(
+    customization: ThingCustomization,
+    onUpdate: (ThingCustomization) -> Unit,
+) {
+    val context = LocalContext.current
+    val existing = remember { TelegramNotifier.loadConfig(context) }
+    var token by remember { mutableStateOf("") }
+    var chatId by remember { mutableStateOf(existing?.chatId ?: "") }
+    var saved by remember { mutableStateOf(existing != null) }
+    var busy by remember { mutableStateOf(false) }
+    var showToken by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = Color.White,
+        unfocusedTextColor = Color.White,
+        focusedContainerColor = Color(0xFF0B1220),
+        unfocusedContainerColor = Color(0xFF0B1220),
+        cursorColor = Color(0xFFA78BFA),
+        focusedBorderColor = Color(0xFFA78BFA),
+        unfocusedBorderColor = Color(0xFF475569),
+        focusedLabelColor = Color(0xFFA78BFA),
+        unfocusedLabelColor = Color(0xFFCBD5E1),
+        focusedPlaceholderColor = Color(0xFF64748B),
+        unfocusedPlaceholderColor = Color(0xFF64748B),
+    )
+
+    SectionLabel("Away guard (Telegram alerts)")
+    ToggleRow("Watch camera when locked or away", customization.awayGuardEnabled) {
+        onUpdate(customization.copy(awayGuardEnabled = it))
+    }
+    Text(
+        text = "While the laptop is locked or you are away, the phone checks the camera for motion and people. A photo is sent to your Telegram chat when a person is detected (at most once per minute). The bot token is encrypted with the Android Keystore and is not included in backups.",
+        fontFamily = FontFamily.Monospace,
+        fontSize = 11.sp,
+        color = Color(0xFF94A3B8),
+    )
+    Text(
+        text = if (saved) "TOKEN: SAVED (encrypted)" else "TOKEN: NOT SAVED YET",
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+        fontSize = 11.sp,
+        color = if (saved) Color(0xFF4ADE80) else Color(0xFFFBBF24),
+    )
+    OutlinedTextField(
+        value = token,
+        onValueChange = {
+            token = it.replace(" ", "").replace("\n", "")
+            status = null
+        },
+        modifier = Modifier.fillMaxWidth(),
+        label = {
+            Text(
+                if (saved) "New bot token (leave blank to keep saved)" else "Telegram bot token",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+            )
+        },
+        placeholder = {
+            Text(
+                if (saved) "Saved token present" else "Paste token from @BotFather",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+            )
+        },
+        visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+        trailingIcon = {
+            TextButton(onClick = { showToken = !showToken }) {
+                Text(
+                    if (showToken) "Hide" else "Show",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.sp,
+                )
+            }
+        },
+        textStyle = androidx.compose.ui.text.TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontSize = 13.sp,
+            color = Color.White,
+        ),
+        colors = fieldColors,
+        singleLine = true,
+    )
+    if (token.isNotBlank()) {
+        Text(
+            text = "Typed ${token.length} characters" + if (showToken) " (visible)" else " (hidden)",
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp,
+            color = Color(0xFFCBD5E1),
+        )
+    }
+    OutlinedTextField(
+        value = chatId,
+        onValueChange = {
+            chatId = it.replace(" ", "").replace("\n", "")
+            status = null
+        },
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text("Telegram chat ID", fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
+        placeholder = { Text("Example: 1210373269", fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
+        textStyle = androidx.compose.ui.text.TextStyle(
+            fontFamily = FontFamily.Monospace,
+            fontSize = 13.sp,
+            color = Color.White,
+        ),
+        colors = fieldColors,
+        singleLine = true,
+    )
+    if (chatId.isNotBlank()) {
+        Text(
+            text = "Chat ID: $chatId",
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            color = Color(0xFFCBD5E1),
+        )
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Button(
+            enabled = !busy && chatId.isNotBlank() && (token.isNotBlank() || saved),
+            onClick = {
+                val current = TelegramNotifier.loadConfig(context)
+                val finalToken = token.trim().ifBlank { current?.token.orEmpty() }
+                if (finalToken.isBlank()) {
+                    status = "Enter a bot token"
+                } else if (chatId.isBlank()) {
+                    status = "Enter a chat ID"
+                } else {
+                    val ok = TelegramNotifier.saveConfig(context, finalToken, chatId.trim())
+                    if (ok) {
+                        saved = true
+                        token = ""
+                        showToken = false
+                        chatId = chatId.trim()
+                        status = "Saved in encrypted storage"
+                    } else {
+                        status = "Could not save the secret"
+                    }
+                }
+            },
+        ) {
+            Text("Save", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+        TextButton(
+            enabled = !busy && saved,
+            onClick = {
+                busy = true
+                status = "Sending test message…"
+                TelegramNotifier.sendTestMessage(context) { ok, error ->
+                    busy = false
+                    status = if (ok) "Test message sent" else "Test failed: ${error ?: "unknown error"}"
+                }
+            },
+        ) {
+            Text("Send test", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+        }
+    }
+    status?.let {
+        val okStatus = it.startsWith("Test message sent") || it.startsWith("Saved")
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (okStatus) Color(0xFF123524) else Color(0xFF2A1A12))
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+        ) {
+            Text(
+                it,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+                color = if (okStatus) Color(0xFF86EFAC) else Color(0xFFFDBA74),
+            )
+        }
+    }
+    Text(
+        text = "Create a bot with @BotFather, send it a message, then read your chat id from api.telegram.org/bot<token>/getUpdates. If Send test fails, turn off VPN or Tailscale on the phone and retry.",
+        fontFamily = FontFamily.Monospace,
+        fontSize = 10.sp,
+        color = Color(0xFF94A3B8),
+    )
 }
 
 private fun formatPresenceTime(ts: Double): String =

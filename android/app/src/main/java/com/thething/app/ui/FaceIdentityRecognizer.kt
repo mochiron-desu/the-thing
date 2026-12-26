@@ -5,10 +5,112 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import org.tensorflow.lite.Interpreter
 import java.io.File
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import kotlin.math.sqrt
+
+/** Holds recent unknown-face embeddings for explicit owner-approved variant feedback only. */
+internal object PendingFaceVariants {
+    private data class PendingFace(val embedding: FloatArray, val trackId: String?, val updatedAtMs: Long)
+
+    private val frames = LinkedHashMap<String, PendingFace>()
+    private val feedbackToVariant = HashMap<String, Int>()
+    private val dismissedTracks = LinkedHashSet<String>()
+    private val approvedTracks = LinkedHashSet<String>()
+
+    @Synchronized
+    fun put(frameId: String, embedding: FloatArray, trackId: String? = null) {
+        trimExpired()
+        frames[frameId] = PendingFace(embedding, trackId, System.currentTimeMillis())
+        while (frames.size > MAX_PENDING_FRAMES) {
+            val oldest = frames.keys.firstOrNull() ?: break
+            frames.remove(oldest)
+        }
+        // A fresh face sample must be able to override a previous false-alert decision.
+        if (trackId != null) dismissedTracks.remove(trackId)
+    }
+
+    @Synchronized
+    fun get(frameId: String): FloatArray? {
+        trimExpired()
+        return frames[frameId]?.embedding
+    }
+
+    @Synchronized
+    fun trackForFrame(frameId: String?): String? {
+        if (frameId.isNullOrBlank()) return null
+        return frames[frameId]?.trackId
+    }
+
+    /** Most recent stored frame id for a person track, if any. */
+    @Synchronized
+    fun frameForTrack(trackId: String?): String? {
+        if (trackId.isNullOrBlank()) return null
+        return frames.entries.lastOrNull { it.value.trackId == trackId }?.key
+    }
+
+    @Synchronized
+    fun markDismissed(frameId: String?, trackId: String?): String? {
+        val track = trackId?.takeIf { it.isNotBlank() } ?: trackForFrame(frameId)
+        if (track != null) {
+            addBounded(dismissedTracks, track)
+            approvedTracks.remove(track)
+        }
+        return track
+    }
+
+    @Synchronized
+    fun markApproved(frameId: String?, trackId: String?): String? {
+        val track = trackId?.takeIf { it.isNotBlank() } ?: trackForFrame(frameId)
+        if (track != null) {
+            addBounded(approvedTracks, track)
+            dismissedTracks.remove(track)
+        }
+        return track
+    }
+
+    @Synchronized
+    fun isDismissed(trackId: String): Boolean = trackId in dismissedTracks
+
+    @Synchronized
+    fun isApproved(trackId: String): Boolean = trackId in approvedTracks
+
+    private fun trimExpired() {
+        val cutoff = System.currentTimeMillis() - PENDING_TTL_MS
+        val expired = frames.filterValues { it.updatedAtMs < cutoff }.keys
+        for (key in expired) frames.remove(key)
+    }
+
+    private fun addBounded(set: LinkedHashSet<String>, value: String) {
+        set.add(value)
+        while (set.size > 200) {
+            val oldest = set.firstOrNull() ?: break
+            set.remove(oldest)
+        }
+    }
+
+    private const val MAX_PENDING_FRAMES = 60
+    private const val PENDING_TTL_MS = 30 * 60 * 1000L
+
+    @Synchronized
+    fun linkFeedback(feedbackId: String, variantIndex: Int) {
+        feedbackToVariant[feedbackId] = variantIndex
+        while (feedbackToVariant.size > 20) {
+            val oldest = feedbackToVariant.keys.firstOrNull() ?: break
+            feedbackToVariant.remove(oldest)
+        }
+    }
+
+    @Synchronized
+    fun variantFor(feedbackId: String): Int? = feedbackToVariant[feedbackId]
+
+    @Synchronized
+    fun unlinkFeedback(feedbackId: String) {
+        feedbackToVariant.remove(feedbackId)
+    }
+}
 
 /** On-device face embedding and single-person verification. No camera images are persisted. */
 internal class FaceIdentityRecognizer(context: Context) : AutoCloseable {
@@ -66,6 +168,82 @@ internal class FaceIdentityRecognizer(context: Context) : AutoCloseable {
 
     fun clearEnrollment() {
         templateFile.delete()
+    }
+
+    /** Append a single new owner variant while preserving all existing variants. */
+    fun appendVariant(embedding: FloatArray): Int {
+        require(embedding.size == EMBEDDING_SIZE) { "invalid embedding" }
+        val normalized = normalize(embedding)
+        val bytes = ByteBuffer.allocate(VARIANT_BYTES).order(ByteOrder.LITTLE_ENDIAN)
+        for (value in normalized) bytes.putFloat(value)
+        val existing = variantCount()
+        if (existing > 0) templateFile.appendBytes(bytes.array()) else templateFile.writeBytes(bytes.array())
+        return existing
+    }
+
+    /** Remove one variant by index; other variants (including the original) are preserved. */
+    fun removeVariant(index: Int): Boolean {
+        val count = variantCount()
+        if (count <= 0 || index !in 0 until count) return false
+        if (count == 1) {
+            templateFile.delete()
+            return true
+        }
+        val all = templateFile.readBytes()
+        val output = ByteArrayOutputStream()
+        for (i in 0 until count) {
+            if (i == index) continue
+            output.write(all, i * VARIANT_BYTES, VARIANT_BYTES)
+        }
+        templateFile.writeBytes(output.toByteArray())
+        return true
+    }
+
+    /**
+     * Owner-approved recognition feedback. Requires an explicit "approve" action
+     * from an authenticated Telegram owner; never called automatically.
+     */
+    fun applyFeedback(
+        feedbackId: String,
+        frameId: String?,
+        action: String,
+        trackId: String? = null,
+    ): Pair<Boolean, String> {
+        return when (action) {
+            "approve" -> {
+                if (frameId.isNullOrBlank()) return Pair(false, "missing frame id")
+                val embedding = PendingFaceVariants.get(frameId)
+                    ?: return Pair(false, "frame embedding is no longer in memory; ask for a fresh snapshot")
+                return try {
+                    val index = appendVariant(embedding)
+                    PendingFaceVariants.linkFeedback(feedbackId, index)
+                    PendingFaceVariants.markApproved(frameId, trackId)
+                    Pair(true, "added variant index $index; original template preserved; marked this person as you")
+                } catch (error: Exception) {
+                    Pair(false, error.message ?: "could not update face template")
+                }
+            }
+            "remove" -> {
+                val index = PendingFaceVariants.variantFor(feedbackId)
+                    ?: return Pair(false, "no added variant recorded for this feedback id")
+                return try {
+                    val ok = removeVariant(index)
+                    if (ok) PendingFaceVariants.unlinkFeedback(feedbackId)
+                    Pair(ok, if (ok) "removed added variant" else "variant index out of range")
+                } catch (error: Exception) {
+                    Pair(false, error.message ?: "could not remove face variant")
+                }
+            }
+            "dismiss", "false_alert", "not_me" -> {
+                val track = PendingFaceVariants.markDismissed(frameId, trackId)
+                if (frameId.isNullOrBlank() && track == null) {
+                    Pair(false, "missing frame id or track id")
+                } else {
+                    Pair(true, "marked as false alert; no new alert for this person")
+                }
+            }
+            else -> Pair(false, "unsupported feedback action: $action")
+        }
     }
 
     fun similarity(embedding: FloatArray): Float? {

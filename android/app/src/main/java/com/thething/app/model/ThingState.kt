@@ -29,6 +29,44 @@ data class ThingState(
     val approvals: ApprovalsInfo = ApprovalsInfo(),
     val quota: QuotaInfo = QuotaInfo(),
     val toast: ToastInfo? = null,
+    @SerialName("phone_command") val phoneCommand: PhoneCommandInfo? = null,
+    @SerialName("unified_away") val unifiedAway: UnifiedAwayInfo? = null,
+    @SerialName("machine_context") val machineContext: MachineContextInfo? = null,
+)
+
+@Serializable
+data class PhoneCommandInfo(
+    val id: String = "",
+    val type: String = "",
+    @SerialName("request_id") val requestId: String? = null,
+    @SerialName("incident_id") val incidentId: String? = null,
+    @SerialName("feedback_id") val feedbackId: String? = null,
+    @SerialName("frame_id") val frameId: String? = null,
+    @SerialName("track_id") val trackId: String? = null,
+    val action: String? = null,
+    val armed: Boolean? = null,
+    val version: Int = 0,
+)
+
+@Serializable
+data class UnifiedAwayInfo(
+    val armed: Boolean = false,
+    @SerialName("desired_armed") val desiredArmed: Boolean = false,
+    val version: Int = 0,
+    val status: String = "unknown",
+    @SerialName("fully_synchronized") val fullySynchronized: Boolean = false,
+    @SerialName("phone_applied_version") val phoneAppliedVersion: Int = 0,
+    @SerialName("phone_applied_armed") val phoneAppliedArmed: Boolean? = null,
+)
+
+@Serializable
+data class MachineContextInfo(
+    @SerialName("failed_logins_1h") val failedLogins1h: Int = 0,
+    @SerialName("last_unlock_ts") val lastUnlockTs: Double? = null,
+    @SerialName("last_unlock_user") val lastUnlockUser: String = "",
+    @SerialName("last_event_summary") val lastEventSummary: String = "",
+    @SerialName("open_incidents_1h") val openIncidents1h: Int = 0,
+    @SerialName("peers_online") val peersOnline: List<String> = emptyList(),
 )
 
 @Serializable
@@ -355,6 +393,7 @@ data class ThingCustomization(
     val filmGrain: Boolean = false,
     val ambientSounds: Boolean = false,
     val faceTrackingEnabled: Boolean = true,
+    val awayGuardEnabled: Boolean = true,
     val previewState: String? = null, // null = live from laptop
     val characterPack: String = "", // "" = built-in, "auto" = daemon character.pack, else pack folder name
 )

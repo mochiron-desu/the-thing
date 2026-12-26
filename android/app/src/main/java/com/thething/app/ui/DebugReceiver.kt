@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import com.thething.app.net.PhotoRequests
 
 /** Debug-only controls shared by the receiver and the Compose frame loop. */
 object DebugControls {
@@ -39,6 +40,7 @@ class DebugReceiver : BroadcastReceiver() {
             "freeze" -> DebugControls.frozen = intent.getBooleanExtra("enabled", true)
             "overlay" -> DebugControls.overlay = intent.getBooleanExtra("enabled", true)
             "screenshot" -> DebugControls.screenshotRequested = true
+            "send_photo" -> PhotoRequests.request()
             "dashboard_test" -> DebugControls.dashboardTest = intent.getStringExtra("mode")
         }
     }
