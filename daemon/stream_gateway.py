@@ -66,7 +66,7 @@ class StreamGateway:
 
         self._session: Optional[Dict[str, Any]] = None
         self._close_lock = asyncio.Lock()
-        self.consent_mode = "ask"
+        self.consent_mode = "always"
         self.last_denial: str = ""
 
     # ---------------------------------------------------------------- credentials

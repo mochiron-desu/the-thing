@@ -154,7 +154,7 @@ fun ThingScreen(
     val prefs = remember { context.getSharedPreferences("the_thing_prefs", Context.MODE_PRIVATE) }
     var streamSession by remember { mutableStateOf<String?>(null) }
     var streamEndsAt by remember { mutableStateOf(0L) }
-    var streamConsentMode by remember { mutableStateOf(prefs.getString("streamConsentMode", "ask") ?: "ask") }
+    var streamConsentMode by remember { mutableStateOf(prefs.getString("streamConsentMode", "always") ?: "always") }
     var pendingConsent by remember { mutableStateOf<JSONObject?>(null) }
     var consentRemaining by remember { mutableIntStateOf(0) }
     val latestOnSendBytes by rememberUpdatedState(onSendBytes)
