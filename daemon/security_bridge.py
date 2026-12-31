@@ -389,21 +389,26 @@ class SecurityBridge:
         action: str,
         track_id: Optional[str] = None,
         incident_id: Optional[str] = None,
+        name: Optional[str] = None,
+        profile_id: Optional[str] = None,
     ) -> Dict[str, Any]:
-        aliases = {"not_me": "dismiss", "false_alert": "dismiss"}
+        aliases = {"not_me": "dismiss", "false_alert": "dismiss", "owner": "approve", "me": "approve"}
         action = aliases.get(action, action)
-        if action not in ("approve", "remove", "dismiss"):
+        if action not in ("approve", "remove", "dismiss", "trusted", "known", "watch", "assign"):
             return {"ok": False, "error": f"unsupported feedback action: {action}"}
-        cmd_id = self.queue_command(
-            {
-                "type": "recognition_feedback",
-                "feedback_id": feedback_id,
-                "frame_id": frame_id,
-                "track_id": track_id,
-                "incident_id": incident_id,
-                "action": action,
-            }
-        )
+        cmd: Dict[str, Any] = {
+            "type": "recognition_feedback",
+            "feedback_id": feedback_id,
+            "frame_id": frame_id,
+            "track_id": track_id,
+            "incident_id": incident_id,
+            "action": action,
+        }
+        if name:
+            cmd["name"] = str(name)
+        if profile_id:
+            cmd["profile_id"] = str(profile_id)
+        cmd_id = self.queue_command(cmd)
         event = threading.Event()
         waiter = {"event": event, "result": None}
         with self._lock:
@@ -452,6 +457,8 @@ class SecurityBridge:
                     str(data.get("action") or ""),
                     data.get("track_id"),
                     data.get("incident_id"),
+                    data.get("name"),
+                    data.get("profile_id"),
                 )
             else:
                 return 404, resp_headers, json.dumps({"ok": False, "error": "not_found"})

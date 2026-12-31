@@ -136,7 +136,11 @@ class StreamGatewayTest(unittest.TestCase):
             # Nested close is a no-op; a normal stop reports stream/stop.
             viewer2 = FakeViewer()
             await self.gateway.open_session(viewer2, {"ticket_id": "st-2", "session_id": "s-2", "max_duration_sec": 5})
+            sent_ok = await self.gateway.send_viewer_json({"type": "face_directory", "directory": {"profiles": []}})
+            self.assertTrue(sent_ok)
+            self.assertIn("face_directory", viewer2.sent[-1])
             await self.gateway.close_session("max_duration_reached")
+            self.assertFalse(await self.gateway.send_viewer_json({"type": "face_directory"}))
             self.assertEqual(self.calls[-1][0], "/api/events/stream/stop")
             self.assertEqual(self.calls[-1][1]["reason"], "max_duration_reached")
 

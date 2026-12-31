@@ -109,7 +109,9 @@ import com.thething.app.net.LatestMachineStatus
 import com.thething.app.net.PhotoRequests
 import org.json.JSONObject
 import androidx.compose.animation.core.Animatable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
@@ -158,11 +160,49 @@ fun ThingScreen(
     var pendingConsent by remember { mutableStateOf<JSONObject?>(null) }
     var consentRemaining by remember { mutableIntStateOf(0) }
     val latestOnSendBytes by rememberUpdatedState(onSendBytes)
+    val latestFaceSendCommand by rememberUpdatedState(onSendCommand)
+    val faceSyncScope = rememberCoroutineScope()
+    val faceDirEvents = remember { MutableSharedFlow<Unit>(extraBufferCapacity = 1) }
+
+    fun pushFaceDirectory() {
+        faceSyncScope.launch(Dispatchers.IO) {
+            runCatching {
+                val dirJson = FaceIdentityRecognizer.buildDirectoryJson(
+                    FaceIdentityRecognizer.sharedStore(context),
+                )
+                val payload = JSONObject()
+                    .put("cmd", "face_directory_state")
+                    .put("directory", JSONObject(dirJson))
+                    .toString()
+                latestFaceSendCommand(payload)
+            }
+        }
+    }
+
     DisposableEffect(Unit) {
         CameraStreamFrames.sender = { frame -> latestOnSendBytes(frame) }
+        val sightingListener: () -> Unit = { faceDirEvents.tryEmit(Unit) }
+        RecentFaceSightings.onChanged = sightingListener
         onDispose {
             CameraStreamFrames.sender = null
             CameraStreamFrames.sessionId = null
+            if (RecentFaceSightings.onChanged === sightingListener) {
+                RecentFaceSightings.onChanged = null
+            }
+        }
+    }
+    LaunchedEffect(connection) {
+        if (connection == ConnectionStatus.CONNECTED) {
+            pushFaceDirectory()
+            faceDirEvents.collect {
+                delay(900L)
+                pushFaceDirectory()
+            }
+        }
+    }
+    LaunchedEffect(showFaceEnrollment, connection) {
+        if (!showFaceEnrollment && connection == ConnectionStatus.CONNECTED) {
+            pushFaceDirectory()
         }
     }
     fun replyStreamConsent(sessionId: String, allow: Boolean) {
@@ -218,6 +258,7 @@ fun ThingScreen(
                     streamSession = sid
                     CameraStreamFrames.sessionId = sid
                     streamEndsAt = System.currentTimeMillis() + 180_000L
+                    pushFaceDirectory()
                 }
             }
             "camera_stream_stop" -> {
@@ -231,6 +272,48 @@ fun ThingScreen(
                 CameraStreamFrames.sessionId = null
                 streamSession = null
                 streamEndsAt = 0L
+            }
+            "face_directory_pull" -> {
+                pushFaceDirectory()
+            }
+            "face_manage_cmd" -> {
+                val reqId = signal.optString("req_id")
+                val action = signal.optString("action")
+                val frameId = signal.optString("frame_id").takeIf { it.isNotBlank() }
+                val trackId = signal.optString("track_id").takeIf { it.isNotBlank() }
+                val profileId = signal.optString("profile_id").takeIf { it.isNotBlank() }
+                val targetProfileId = signal.optString("target_profile_id").takeIf { it.isNotBlank() }
+                val category = signal.optString("category").takeIf { it.isNotBlank() }
+                val name = signal.optString("name").takeIf { it.isNotBlank() }
+                faceSyncScope.launch(Dispatchers.IO) {
+                    val (ok, detail) = runCatching {
+                        FaceIdentityRecognizer.applyManagementAction(
+                            context = context,
+                            action = action,
+                            frameId = frameId,
+                            trackId = trackId,
+                            profileId = profileId,
+                            targetProfileId = targetProfileId,
+                            category = category,
+                            name = name,
+                            feedbackId = reqId.ifBlank { "live" },
+                        )
+                    }.getOrElse { Pair(false, it.message ?: "face action failed") }
+                    val dirObj = runCatching {
+                        JSONObject(
+                            FaceIdentityRecognizer.buildDirectoryJson(
+                                FaceIdentityRecognizer.sharedStore(context),
+                            ),
+                        )
+                    }.getOrNull()
+                    val ack = JSONObject()
+                        .put("cmd", "face_manage_ack")
+                        .put("req_id", reqId)
+                        .put("ok", ok)
+                        .put("detail", detail)
+                    if (dirObj != null) ack.put("directory", dirObj)
+                    latestFaceSendCommand(ack.toString())
+                }
             }
         }
     }
@@ -310,13 +393,21 @@ fun ThingScreen(
             "recognition_feedback" -> {
                 val result = runCatching {
                     FaceIdentityRecognizer(context).use { recognizer ->
-                        recognizer.applyFeedback(cmd.feedbackId ?: "", cmd.frameId, cmd.action ?: "", cmd.trackId)
+                        recognizer.applyFeedback(
+                            feedbackId = cmd.feedbackId ?: "",
+                            frameId = cmd.frameId,
+                            action = cmd.action ?: "",
+                            trackId = cmd.trackId,
+                            name = cmd.name,
+                            targetProfileId = cmd.profileId,
+                        )
                     }
                 }.getOrElse { Pair(false, it.message ?: "face feedback failed") }
                 onSendCommand(
                     JSONObject().put("cmd", "phone_command_ack").put("id", cmd.id)
                         .put("ok", result.first).put("detail", result.second).toString()
                 )
+                pushFaceDirectory()
             }
             else -> onSendCommand(
                 JSONObject().put("cmd", "phone_command_ack").put("id", cmd.id)

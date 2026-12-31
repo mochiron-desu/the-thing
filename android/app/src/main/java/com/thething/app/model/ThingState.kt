@@ -43,6 +43,8 @@ data class PhoneCommandInfo(
     @SerialName("feedback_id") val feedbackId: String? = null,
     @SerialName("frame_id") val frameId: String? = null,
     @SerialName("track_id") val trackId: String? = null,
+    @SerialName("profile_id") val profileId: String? = null,
+    val name: String? = null,
     val action: String? = null,
     val armed: Boolean? = null,
     val version: Int = 0,

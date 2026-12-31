@@ -291,9 +291,23 @@ class ThingSocketClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 try {
-                    if (text.contains("camera_stream_") || text.contains("stream_error")) {
+                    if (
+                        text.contains("camera_stream_") ||
+                        text.contains("stream_error") ||
+                        text.contains("face_manage_cmd") ||
+                        text.contains("face_directory_pull")
+                    ) {
                         val signal = JSONObject(text)
-                        if (signal.optString("type") in setOf("camera_stream_request", "camera_stream_start", "camera_stream_stop", "stream_error")) {
+                        if (
+                            signal.optString("type") in setOf(
+                                "camera_stream_request",
+                                "camera_stream_start",
+                                "camera_stream_stop",
+                                "stream_error",
+                                "face_manage_cmd",
+                                "face_directory_pull",
+                            )
+                        ) {
                             _cameraSignal.value = signal
                         }
                     }

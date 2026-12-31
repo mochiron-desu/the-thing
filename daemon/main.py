@@ -51,6 +51,29 @@ logging.basicConfig(
 )
 log = logging.getLogger("the_thing")
 
+ALLOWED_FACE_ACTIONS = frozenset(
+    {
+        "approve",
+        "owner",
+        "me",
+        "trusted",
+        "known",
+        "watch",
+        "assign",
+        "dismiss",
+        "false_alert",
+        "not_me",
+        "remove",
+        "rename",
+        "reclassify",
+        "classify",
+        "merge",
+        "trim",
+        "delete",
+        "forget",
+    }
+)
+
 
 class TheThingDaemon:
     def __init__(self, config_path: Path) -> None:
@@ -193,6 +216,9 @@ class TheThingDaemon:
         )
         self._stream_consent_waiters: Dict[str, asyncio.Future] = {}
         self._stream_hb_ts = 0.0
+        self._face_directory: Dict[str, Any] = {"updated_at_ts": 0, "profiles": [], "recent": []}
+        self._face_subscribers: Set[ServerConnection] = set()
+        self._face_action_waiters: Dict[str, asyncio.Future] = {}
         appr_cfg = self.cfg.data.get("approvals", {})
         self.approvals = ApprovalStore(
             timeout_sec=float(appr_cfg.get("timeout_sec", 120.0)),
@@ -281,6 +307,9 @@ class TheThingDaemon:
         if parsed_path.path == "/stream":
             await self._handle_stream_viewer(ws, parse_qs(parsed_path.query))
             return
+        if parsed_path.path == "/faces":
+            await self._handle_faces_viewer(ws)
+            return
         try:
             raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
             msg = json.loads(raw)
@@ -320,6 +349,8 @@ class TheThingDaemon:
         try:
             if self.last_payload_json:
                 await ws.send(self.last_payload_json)
+            await ws.send(json.dumps({"type": "face_directory_pull", "ts": time.time()}))
+            await self._broadcast_face_directory()
             async for raw in ws:
                 await self._handle_command(ws, raw)
         except websockets.ConnectionClosed:
@@ -327,6 +358,7 @@ class TheThingDaemon:
         finally:
             self.clients.discard(ws)
             log.info("Phone disconnected (%d total)", len(self.clients))
+            await self._broadcast_face_directory()
             if not self.clients and self.stream_gateway.is_active:
                 await self.stream_gateway.close_session("watcher_offline")
 
@@ -437,6 +469,36 @@ class TheThingDaemon:
             mode = str(msg.get("consent_mode") or "").strip().lower()
             if mode in ("always", "ask", "never"):
                 self.stream_gateway.consent_mode = mode
+        elif cmd == "face_directory_state":
+            directory = msg.get("directory")
+            if isinstance(directory, dict):
+                self._face_directory = {
+                    "updated_at_ts": int(directory.get("updated_at_ts") or time.time()),
+                    "profiles": list(directory.get("profiles") or [])[:80],
+                    "recent": list(directory.get("recent") or [])[:30],
+                }
+                await self._broadcast_face_directory()
+        elif cmd == "face_manage_ack":
+            req_id = str(msg.get("req_id") or "")
+            directory = msg.get("directory")
+            if isinstance(directory, dict):
+                self._face_directory = {
+                    "updated_at_ts": int(directory.get("updated_at_ts") or time.time()),
+                    "profiles": list(directory.get("profiles") or [])[:80],
+                    "recent": list(directory.get("recent") or [])[:30],
+                }
+                await self._broadcast_face_directory()
+            fut = self._face_action_waiters.get(req_id)
+            if fut is not None and not fut.done():
+                fut.set_result(
+                    {
+                        "type": "face_action_ack",
+                        "req_id": req_id,
+                        "ok": bool(msg.get("ok")),
+                        "detail": str(msg.get("detail") or ""),
+                        "directory": self._face_directory,
+                    }
+                )
         elif cmd == "phone_command_ack":
             result = self.security_bridge.handle_phone_ack(
                 str(msg.get("id") or ""), bool(msg.get("ok", True)), str(msg.get("detail") or "")
@@ -566,18 +628,20 @@ class TheThingDaemon:
             if not self.stream_gateway.is_active:
                 return
             await self._phone_broadcast({"type": "camera_stream_start", "session_id": session_id})
-            try:
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "stream_started",
-                            "session_id": session_id,
-                            "max_duration_sec": int(result.get("max_duration_sec") or 180),
-                        }
-                    )
-                )
-            except Exception:
-                pass
+            await self.stream_gateway.send_viewer_json(
+                {
+                    "type": "stream_started",
+                    "session_id": session_id,
+                    "max_duration_sec": int(result.get("max_duration_sec") or 180),
+                }
+            )
+            await self.stream_gateway.send_viewer_json(
+                {
+                    "type": "face_directory",
+                    "watcher_online": bool(self.clients),
+                    "directory": self._face_directory,
+                }
+            )
             await self.stream_gateway.wait_closed()
         finally:
             watcher.cancel()
@@ -593,12 +657,172 @@ class TheThingDaemon:
                     msg = json.loads(raw)
                 except Exception:
                     continue
-                if msg.get("cmd") == "stop" or msg.get("type") == "stop":
+                if not isinstance(msg, dict):
+                    continue
+                cmd = msg.get("cmd") or msg.get("type")
+                if cmd == "stop":
                     await self.stream_gateway.close_session("stopped_remote")
                     return
+                if cmd == "get_faces":
+                    if self.clients:
+                        await self._phone_broadcast({"type": "face_directory_pull", "ts": time.time()})
+                    await self.stream_gateway.send_viewer_json(
+                        {
+                            "type": "face_directory",
+                            "watcher_online": bool(self.clients),
+                            "directory": self._face_directory,
+                        }
+                    )
+                elif cmd == "face_action":
+                    ack = await self._dispatch_face_action(msg)
+                    await self.stream_gateway.send_viewer_json(ack)
         except Exception:
             pass
         await self.stream_gateway.close_session("viewer_disconnected")
+
+    async def _broadcast_face_directory(self) -> None:
+        payload = {
+            "type": "face_directory",
+            "watcher_online": bool(self.clients),
+            "directory": self._face_directory,
+        }
+        if self.stream_gateway.is_active:
+            await self.stream_gateway.send_viewer_json(payload)
+        if not self._face_subscribers:
+            return
+        text = json.dumps(payload)
+        dead: list[ServerConnection] = []
+        for sub in list(self._face_subscribers):
+            try:
+                await sub.send(text)
+            except Exception:
+                dead.append(sub)
+        for sub in dead:
+            self._face_subscribers.discard(sub)
+
+    async def _dispatch_face_action(self, msg: Dict[str, Any]) -> Dict[str, Any]:
+        req_id = str(msg.get("req_id") or f"fa-{int(time.time() * 1000)}").strip()[:32]
+        action = str(msg.get("action") or "").strip().lower()
+        if action not in ALLOWED_FACE_ACTIONS:
+            return {
+                "type": "face_action_ack",
+                "req_id": req_id,
+                "ok": False,
+                "detail": f"Unsupported face action: {action or 'empty'}",
+                "directory": self._face_directory,
+            }
+        if not self.clients:
+            return {
+                "type": "face_action_ack",
+                "req_id": req_id,
+                "ok": False,
+                "detail": "Watcher phone is offline",
+                "directory": self._face_directory,
+            }
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        self._face_action_waiters[req_id] = fut
+        try:
+            await self._phone_broadcast(
+                {
+                    "type": "face_manage_cmd",
+                    "req_id": req_id,
+                    "action": action,
+                    "frame_id": str(msg.get("frame_id") or "")[:40],
+                    "track_id": str(msg.get("track_id") or "")[:48],
+                    "profile_id": str(msg.get("profile_id") or "")[:36],
+                    "target_profile_id": str(msg.get("target_profile_id") or "")[:36],
+                    "category": str(msg.get("category") or "")[:20],
+                    "name": str(msg.get("name") or "").strip()[:36],
+                }
+            )
+            return await asyncio.wait_for(fut, timeout=6.0)
+        except asyncio.TimeoutError:
+            return {
+                "type": "face_action_ack",
+                "req_id": req_id,
+                "ok": False,
+                "detail": "Timed out waiting for watcher phone",
+                "directory": self._face_directory,
+            }
+        finally:
+            self._face_action_waiters.pop(req_id, None)
+
+    async def _handle_faces_viewer(self, ws: ServerConnection) -> None:
+        """Pinned-TLS /faces channel for authenticated mesh devices (lap-deck Live tab)."""
+        try:
+            raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
+            msg = json.loads(raw)
+        except Exception:
+            await ws.close(4403, "auth_required")
+            return
+        if not isinstance(msg, dict) or msg.get("cmd") != "auth_device":
+            await ws.close(4403, "auth_required")
+            return
+        device_id = str(msg.get("device_id") or "").strip()
+        ts_val = str(msg.get("ts") or "").strip()
+        nonce = str(msg.get("nonce") or "")[:64]
+        sig = str(msg.get("sig") or "").strip()
+        ok, reason, _ = self.security_bridge.verify_incoming(
+            {
+                "x-device-id": device_id,
+                "x-device-timestamp": ts_val,
+                "x-device-signature": sig,
+            },
+            nonce.encode("utf-8"),
+        )
+        if not ok:
+            try:
+                await ws.send(json.dumps({"type": "error", "error": reason}))
+            except Exception:
+                pass
+            await ws.close(4403, "unauthorized")
+            return
+
+        self._face_subscribers.add(ws)
+        try:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "face_directory",
+                        "watcher_online": bool(self.clients),
+                        "directory": self._face_directory,
+                    }
+                )
+            )
+            if self.clients:
+                await self._phone_broadcast({"type": "face_directory_pull", "ts": time.time()})
+            async for raw in ws:
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    req = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(req, dict):
+                    continue
+                cmd = req.get("cmd") or req.get("type")
+                if cmd == "ping":
+                    await ws.send(json.dumps({"type": "pong"}))
+                elif cmd == "get_faces":
+                    if self.clients:
+                        await self._phone_broadcast({"type": "face_directory_pull", "ts": time.time()})
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "face_directory",
+                                "watcher_online": bool(self.clients),
+                                "directory": self._face_directory,
+                            }
+                        )
+                    )
+                elif cmd == "face_action":
+                    ack = await self._dispatch_face_action(req)
+                    await ws.send(json.dumps(ack))
+        except websockets.ConnectionClosed:
+            pass
+        finally:
+            self._face_subscribers.discard(ws)
 
     async def broadcast(self, payload_json: str) -> None:
         if not self.clients:

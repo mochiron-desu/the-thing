@@ -20,15 +20,28 @@ object CameraStreamFrames {
     @Volatile
     var sender: ((ByteArray) -> Unit)? = null
 
-    fun emit(jpeg: ByteArray, width: Int, height: Int, fps: Int = 9) {
+    fun emit(
+        jpeg: ByteArray,
+        width: Int,
+        height: Int,
+        fps: Int = 9,
+        facesJson: String = "[]",
+    ) {
         if (sessionId == null) return
         val send = sender ?: return
-        runCatching { send(buildFrame(jpeg, width, height, fps)) }
+        runCatching { send(buildFrame(jpeg, width, height, fps, facesJson)) }
     }
 
-    fun buildFrame(jpeg: ByteArray, width: Int, height: Int, fps: Int): ByteArray {
+    fun buildFrame(
+        jpeg: ByteArray,
+        width: Int,
+        height: Int,
+        fps: Int,
+        facesJson: String = "[]",
+    ): ByteArray {
         val ts = System.currentTimeMillis() / 1000.0
-        val header = "{\"w\":$width,\"h\":$height,\"ts\":$ts,\"fps\":$fps}".toByteArray(Charsets.UTF_8)
+        val safeFaces = facesJson.ifBlank { "[]" }
+        val header = "{\"w\":$width,\"h\":$height,\"ts\":$ts,\"fps\":$fps,\"faces\":$safeFaces}".toByteArray(Charsets.UTF_8)
         val out = ByteBuffer.allocate(8 + header.size + jpeg.size)
         out.put(1) // version
         out.put(0) // flags

@@ -252,6 +252,7 @@ class StreamGateway:
         session: Dict[str, Any] = {
             "viewer": viewer_ws,
             "queue": queue,
+            "send_lock": asyncio.Lock(),
             "ticket_id": ticket["ticket_id"],
             "session_id": ticket["session_id"],
             "started_at": time.monotonic(),
@@ -270,11 +271,29 @@ class StreamGateway:
                 frame = await session["queue"].get()
                 if frame is None:
                     break
-                await session["viewer"].send(frame)
+                async with session["send_lock"]:
+                    if session["closed"]:
+                        break
+                    await session["viewer"].send(frame)
         except asyncio.CancelledError:
             return
         except Exception:
             await self.close_session("viewer_disconnected")
+
+    async def send_viewer_json(self, payload: Dict[str, Any]) -> bool:
+        """Send a control/metadata JSON message to the active viewer, serialized with frames."""
+        session = self._session
+        if session is None or session["closed"]:
+            return False
+        try:
+            text = json.dumps(payload)
+            async with session["send_lock"]:
+                if session["closed"]:
+                    return False
+                await session["viewer"].send(text)
+            return True
+        except Exception:
+            return False
 
     async def _ttl_loop(self, session: Dict[str, Any]) -> None:
         deadline = session["started_at"] + session["max_duration_sec"]

@@ -15,6 +15,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.thething.app.model.ThingCustomization
+import com.thething.app.net.TelegramNotifier
 import com.thething.app.net.ThingSocketClient
 import com.thething.app.ui.ThingScreen
 import com.thething.app.net.ThingSocketClient.WifiConfig
@@ -58,6 +59,7 @@ class MainActivity : ComponentActivity() {
         }
 
         socketClient.start()
+        TelegramNotifier.startCommandPolling(this)
 
         setContent {
             val state by socketClient.state.collectAsState()
@@ -143,6 +145,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        TelegramNotifier.stopCommandPolling()
         socketClient.stop()
     }
 }
