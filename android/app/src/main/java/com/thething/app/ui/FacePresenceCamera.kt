@@ -356,9 +356,11 @@ fun FacePresenceCamera(
                                                 val fid = newFrameId()
                                                 var matched: FaceMatch? = null
                                                 var bestSim = -1f
+                                                var canSave = false
                                                 val alignedCrop = frame.alignFace(face)
                                                 if (alignedCrop != null) {
                                                     try {
+                                                        canSave = alignedCrop.canSaveAsTemplate
                                                         val emb = recognizer.embed(alignedCrop.bitmap)
                                                         if (recognizer.hasAnyProfiles()) {
                                                             val idRes = recognizer.identify(emb)
@@ -406,6 +408,7 @@ fun FacePresenceCamera(
                                                     profileId = matched?.profileId,
                                                     name = matched?.name,
                                                     similarity = matched?.similarity ?: bestSim,
+                                                    canSaveTemplate = canSave,
                                                 )
                                             }
                                             val orderedPhotoBoxes = FaceOverlays.orderLeftToRight(photoBoxes)
@@ -420,6 +423,7 @@ fun FacePresenceCamera(
                                                     matchedCategory = box.category,
                                                     similarity = box.similarity,
                                                     isBodyOnly = box.isBodyOnly,
+                                                    canSaveTemplate = box.canSaveTemplate,
                                                     cropJpeg = frame.cropZoomedFaceJpeg(box),
                                                 )
                                             }
@@ -631,6 +635,7 @@ fun FacePresenceCamera(
                                                             matchedCategory = box.category,
                                                             similarity = box.similarity,
                                                             isBodyOnly = box.isBodyOnly,
+                                                            canSaveTemplate = box.canSaveTemplate,
                                                             cropJpeg = if (!box.isBodyOnly) frame.cropZoomedFaceJpeg(box) else null,
                                                         )
                                                     }
@@ -646,6 +651,7 @@ fun FacePresenceCamera(
                                                         matchedProfileId = track.matchedProfileId,
                                                         matchedName = track.matchedName,
                                                         matchedCategory = track.matchedCategory,
+                                                        canSaveTemplate = PendingFaceVariants.canSaveTemplate(feedbackFrameId, track.id),
                                                     )
                                                     if (jpeg != null && TelegramNotifier.isConfigured(context)) {
                                                         TelegramNotifier.sendMultiFacePhoto(
@@ -739,12 +745,17 @@ fun FacePresenceCamera(
                                                                 if (collecting.get()) {
                                                                     if (!alignedCrop.canSaveAsTemplate) {
                                                                         Log.d(TAG, "Skipping unclear enrollment frame: aligned=${alignedCrop.aligned} eyeDist=${"%.1f".format(alignedCrop.eyeDistance)} yaw=${"%.1f".format(alignedCrop.headYaw)}")
+                                                                        val hintLabel = if (!alignedCrop.aligned || alignedCrop.eyeDistance < AlignedFaceCrop.MIN_TEMPLATE_EYE_DIST_PX) {
+                                                                            "Move closer"
+                                                                        } else {
+                                                                            "Look toward camera"
+                                                                        }
                                                                         livePreviewBoxes += FaceOverlayBox(
                                                                             left = b.left.toFloat(),
                                                                             top = b.top.toFloat(),
                                                                             right = b.right.toFloat(),
                                                                             bottom = b.bottom.toFloat(),
-                                                                            label = "Look toward camera",
+                                                                            label = hintLabel,
                                                                             category = null,
                                                                         )
                                                                         continue

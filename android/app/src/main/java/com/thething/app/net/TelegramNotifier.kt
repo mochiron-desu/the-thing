@@ -243,6 +243,7 @@ object TelegramNotifier {
         val matchedProfileId: String? = null,
         val matchedName: String? = null,
         val matchedCategory: String? = null,
+        val canSaveTemplate: Boolean = true,
     )
 
     /** One numbered face slot (ordered left-to-right #1..#N) inside a multi-face Telegram photo. */
@@ -255,6 +256,7 @@ object TelegramNotifier {
         val matchedCategory: String? = null,
         val similarity: Float = -1f,
         val isBodyOnly: Boolean = false,
+        val canSaveTemplate: Boolean = true,
         val cropJpeg: ByteArray? = null,
     )
 
@@ -267,16 +269,24 @@ object TelegramNotifier {
         var category: String?,
         var similarity: Float,
         val isBodyOnly: Boolean,
+        val canSaveTemplate: Boolean,
         val cropJpeg: ByteArray?,
         var resolvedState: String? = null, // "saved" | "ignored" | null
         var autoNamedProfileId: String? = null,
     ) {
+        val canCategorizeNew: Boolean
+            get() = !isBodyOnly && canSaveTemplate && !frameId.isNullOrBlank()
+
+        val hasAnyAction: Boolean
+            get() = canCategorizeNew || !profileId.isNullOrBlank() || !trackId.isNullOrBlank()
+
         fun toAlertTarget() = AlertTarget(
             frameId = frameId,
             trackId = trackId,
             matchedProfileId = profileId,
             matchedName = name,
             matchedCategory = category,
+            canSaveTemplate = canSaveTemplate,
         )
 
         fun summaryLine(): String {
@@ -288,6 +298,7 @@ object TelegramNotifier {
                 category == FaceCategory.OWNER -> "#$index: 👑 ${name ?: "Owner"}$pct"
                 category != null -> "#$index: ${FaceCategory.badge(category!!)} ${name ?: "Known"} [${FaceCategory.label(category!!)}]$pct"
                 isBodyOnly -> "#$index: 🚶 Person (face not visible)"
+                !canSaveTemplate -> "#$index: 🌫 Unknown face (too small/angled to classify)"
                 else -> "#$index: ❓ Unknown face"
             }
         }
@@ -300,6 +311,7 @@ object TelegramNotifier {
                 category != null ->
                     "#$index ${FaceCategory.badge(category!!)} ${(name ?: "Known").take(12)}"
                 isBodyOnly -> "#$index 🚶 Person"
+                !canSaveTemplate -> "#$index 🌫 Low detail"
                 else -> "🎯 #$index ❓ Classify"
             }
         }
@@ -597,9 +609,11 @@ object TelegramNotifier {
                 refreshSessionMessage(appContext, store, session, messageId, isPhotoMsg)
             }
             "cr" -> {
-                val withCrops = session.slots.filter { it.cropJpeg != null && it.cropJpeg.isNotEmpty() }
+                val withCrops = session.slots.filter {
+                    it.cropJpeg != null && it.cropJpeg.isNotEmpty() && it.hasAnyAction
+                }
                 if (withCrops.isEmpty()) {
-                    answerCallback(appContext, callbackId, "No zoomed face crops available for this photo")
+                    answerCallback(appContext, callbackId, "No classifiable face crops in this photo")
                     return
                 }
                 session.cropsSent = true
@@ -741,6 +755,7 @@ object TelegramNotifier {
             category = slot.category,
             similarity = slot.similarity,
             isBodyOnly = slot.isBodyOnly,
+            canSaveTemplate = slot.canSaveTemplate,
             cropJpeg = null,
             resolvedState = slot.resolvedState,
             autoNamedProfileId = slot.autoNamedProfileId,
@@ -1149,6 +1164,13 @@ object TelegramNotifier {
             else -> null
         }
         if (directCat != null && target != null) {
+            if (chosenSlot != null && !chosenSlot.canSaveTemplate) {
+                sendText(
+                    appContext,
+                    "⚠️ Face #${chosenSlot.index} landmarks are too small or angled in that photo to save a clean profile. Wait for a closer view.",
+                )
+                return
+            }
             val (ok, detail) = applyFaceFeedback(
                 appContext = appContext,
                 action = directCat,
@@ -1265,6 +1287,7 @@ object TelegramNotifier {
             matchedProfileId = primary.matchedProfileId ?: fallback.matchedProfileId,
             matchedName = primary.matchedName ?: fallback.matchedName,
             matchedCategory = primary.matchedCategory ?: fallback.matchedCategory,
+            canSaveTemplate = primary.canSaveTemplate && fallback.canSaveTemplate,
         )
     }
 
@@ -1298,6 +1321,7 @@ object TelegramNotifier {
                     matchedProfileId = target.matchedProfileId,
                     matchedName = target.matchedName,
                     matchedCategory = target.matchedCategory,
+                    canSaveTemplate = target.canSaveTemplate,
                 ),
             )
         } else emptyList()
@@ -1337,6 +1361,7 @@ object TelegramNotifier {
                 category = slot.matchedCategory,
                 similarity = slot.similarity,
                 isBodyOnly = slot.isBodyOnly,
+                canSaveTemplate = slot.canSaveTemplate,
                 cropJpeg = slot.cropJpeg,
             )
         }
@@ -1362,17 +1387,35 @@ object TelegramNotifier {
             session.workstationLine?.let { appendLine(it) }
             appendLine()
             if (session.slots.size == 1) {
-                appendLine(session.slots[0].summaryLine())
-                if (session.slots[0].resolvedState == null && session.slots[0].category == null && !session.slots[0].isBodyOnly) {
-                    append("Classify Face #1 below, or reply 'trusted <Name>' / 'known <Name>':")
+                val slot = session.slots[0]
+                appendLine(slot.summaryLine())
+                if (slot.resolvedState == null && slot.category == null && !slot.isBodyOnly) {
+                    if (slot.canCategorizeNew) {
+                        append("Classify Face #1 below, or reply 'trusted <Name>' / 'known <Name>':")
+                    } else {
+                        append("Landmarks are too small or angled to save this face.")
+                    }
                 }
             } else {
                 appendLine("Faces (left -> right):")
                 session.slots.forEach { slot -> appendLine(slot.summaryLine()) }
-                appendLine()
+                val anyClassifiable = session.slots.any {
+                    it.resolvedState == null && (it.canCategorizeNew || !it.profileId.isNullOrBlank())
+                }
                 if (session.selectedIndex > 0) {
-                    append("🎯 Selected Face #${session.selectedIndex} - choose category below (or reply '#${session.selectedIndex} trusted <Name>'):")
-                } else {
+                    val focused = session.slots.firstOrNull { it.index == session.selectedIndex }
+                    appendLine()
+                    when {
+                        focused == null -> {}
+                        focused.canCategorizeNew ->
+                            append("🎯 Selected Face #${focused.index} - choose category below (or reply '#${focused.index} trusted <Name>'):")
+                        !focused.profileId.isNullOrBlank() ->
+                            append("Selected Face #${focused.index}:")
+                        else ->
+                            append("Face #${focused.index} landmarks are too small/angled to save as a profile:")
+                    }
+                } else if (anyClassifiable) {
+                    appendLine()
                     append("Tap a face number below to classify it (or reply '#2 trusted <Name>'):")
                 }
             }
@@ -1408,6 +1451,9 @@ object TelegramNotifier {
         // Single-face direct view
         if (session.slots.size == 1) {
             val slot = session.slots[0]
+            if (!slot.hasAnyAction) {
+                return emptyKeyboard()
+            }
             if (slot.resolvedState == "saved") {
                 val row = JSONArray()
                 if (slot.profileId != null && slot.profileId != FaceProfileStore.OWNER_ID) {
@@ -1421,9 +1467,14 @@ object TelegramNotifier {
             return JSONObject().put("inline_keyboard", rows).toString()
         }
 
+        val actionableSlots = session.slots.filter { it.hasAnyAction }
+        if (actionableSlots.isEmpty()) {
+            return emptyKeyboard()
+        }
+
         // Multi-face: Hub Mode vs Focused Face #K Mode
         val focused = if (session.selectedIndex > 0) {
-            session.slots.firstOrNull { it.index == session.selectedIndex }
+            session.slots.firstOrNull { it.index == session.selectedIndex && it.hasAnyAction }
         } else null
 
         if (focused != null) {
@@ -1437,7 +1488,7 @@ object TelegramNotifier {
             )
             appendFaceActionRows(rows, sid, focused, hasOthers, multiFace = true)
         } else {
-            for (chunk in session.slots.chunked(2)) {
+            for (chunk in actionableSlots.chunked(2)) {
                 val row = JSONArray()
                 for (slot in chunk) {
                     row.put(btn(slot.shortButtonLabel(), encodeSessionCallback(sid, slot.index, "sl")))
@@ -1453,12 +1504,14 @@ object TelegramNotifier {
                 rows.put(renameRow)
             }
             val utilRow = JSONArray()
-            val hasCrops = !session.cropsSent && session.slots.any { it.cropJpeg != null && it.cropJpeg.isNotEmpty() }
+            val hasCrops = !session.cropsSent && actionableSlots.any { it.cropJpeg != null && it.cropJpeg.isNotEmpty() }
             if (hasCrops) {
                 utilRow.put(btn("🔍 Zoom Face Crops", encodeSessionCallback(sid, 0, "cr")))
             }
-            val hasUnresolved = session.slots.any { it.resolvedState == null && it.category == null }
-            if (hasUnresolved) {
+            val hasUnresolvedTrack = actionableSlots.any {
+                it.resolvedState == null && it.category == null && !it.trackId.isNullOrBlank()
+            }
+            if (hasUnresolvedTrack) {
                 utilRow.put(btn("🙈 Ignore Unknown", encodeSessionCallback(sid, 0, "da")))
             }
             utilRow.put(btn("✅ Done", encodeSessionCallback(sid, 0, "dn")))
@@ -1479,22 +1532,29 @@ object TelegramNotifier {
         if (!slot.profileId.isNullOrBlank()) {
             val pid = slot.profileId
             val row1 = JSONArray()
-                .put(btn("➕ ${tag}Add Sample", encodeSessionCallback(sid, slot.index, "as", pid)))
+            if (slot.canCategorizeNew) {
+                row1.put(btn("➕ ${tag}Add Sample", encodeSessionCallback(sid, slot.index, "as", pid)))
+            }
             if (slot.category != FaceCategory.TRUSTED && slot.category != FaceCategory.OWNER) {
                 row1.put(btn("💚 ${tag}Trusted", encodeSessionCallback(sid, slot.index, "mt", pid)))
             }
             if (pid != FaceProfileStore.OWNER_ID) {
                 row1.put(btn("✏️ Name", encodeSessionCallback(sid, slot.index, "rn", pid)))
             }
-            rows.put(row1)
+            if (row1.length() > 0) rows.put(row1)
+
             val row2 = JSONArray()
-                .put(btn("👑 ${tag}is Me", encodeSessionCallback(sid, slot.index, "me")))
-            if (hasOthers) {
-                row2.put(btn("🔀 Reassign…", encodeSessionCallback(sid, slot.index, "pk")))
+            if (slot.canCategorizeNew) {
+                row2.put(btn("👑 ${tag}is Me", encodeSessionCallback(sid, slot.index, "me")))
+                if (hasOthers) {
+                    row2.put(btn("🔀 Reassign…", encodeSessionCallback(sid, slot.index, "pk")))
+                }
             }
-            row2.put(btn("🙈 False", encodeSessionCallback(sid, slot.index, "dm")))
-            rows.put(row2)
-        } else if (!slot.frameId.isNullOrBlank()) {
+            if (!slot.trackId.isNullOrBlank()) {
+                row2.put(btn("🙈 False", encodeSessionCallback(sid, slot.index, "dm")))
+            }
+            if (row2.length() > 0) rows.put(row2)
+        } else if (slot.canCategorizeNew) {
             rows.put(
                 JSONArray()
                     .put(btn("👑 ${tag}It's Me", encodeSessionCallback(sid, slot.index, "me")))
@@ -1508,10 +1568,11 @@ object TelegramNotifier {
             }
             row2.put(btn("🙈 Ignore", encodeSessionCallback(sid, slot.index, "dm")))
             rows.put(row2)
-        } else {
+        } else if (!slot.trackId.isNullOrBlank()) {
+            // Landmarks too small/angled to save a profile, only offer alert-muting actions.
             rows.put(
                 JSONArray()
-                    .put(btn("👑 ${tag}It's Me", encodeSessionCallback(sid, slot.index, "me")))
+                    .put(btn("👑 ${tag}Mute (Me)", encodeSessionCallback(sid, slot.index, "me")))
                     .put(btn("🙈 Ignore", encodeSessionCallback(sid, slot.index, "dm"))),
             )
         }
@@ -1726,22 +1787,29 @@ object TelegramNotifier {
     internal fun feedbackKeyboard(store: FaceProfileStore, target: AlertTarget): String {
         val rows = JSONArray()
         val hasOthers = store.nonOwnerCount() > 0
+        val canSave = target.canSaveTemplate && !target.frameId.isNullOrBlank()
         if (!target.matchedProfileId.isNullOrBlank()) {
             val pid = target.matchedProfileId
             val row1 = JSONArray()
-                .put(btn("➕ Add sample", encodeAlertCallback("as", target, pid)))
+            if (canSave) {
+                row1.put(btn("➕ Add sample", encodeAlertCallback("as", target, pid)))
+            }
             if (target.matchedCategory != FaceCategory.TRUSTED && target.matchedCategory != FaceCategory.OWNER) {
                 row1.put(btn("💚 Make Trusted", encodeAlertCallback("mt", target, pid)))
             }
-            rows.put(row1)
+            if (row1.length() > 0) rows.put(row1)
             val row2 = JSONArray()
-                .put(btn("👑 That's me", encodeAlertCallback("me", target)))
-            if (hasOthers) {
-                row2.put(btn("🔀 Reassign…", encodeAlertCallback("pk", target)))
+            if (canSave) {
+                row2.put(btn("👑 That's me", encodeAlertCallback("me", target)))
+                if (hasOthers) {
+                    row2.put(btn("🔀 Reassign…", encodeAlertCallback("pk", target)))
+                }
             }
-            row2.put(btn("🙈 False match", encodeAlertCallback("dm", target)))
-            rows.put(row2)
-        } else if (!target.frameId.isNullOrBlank()) {
+            if (!target.trackId.isNullOrBlank()) {
+                row2.put(btn("🙈 False match", encodeAlertCallback("dm", target)))
+            }
+            if (row2.length() > 0) rows.put(row2)
+        } else if (canSave) {
             rows.put(
                 JSONArray()
                     .put(btn("✅ That's me", encodeAlertCallback("me", target)))
@@ -1755,10 +1823,10 @@ object TelegramNotifier {
             }
             row2.put(btn("🙈 False alert", encodeAlertCallback("dm", target)))
             rows.put(row2)
-        } else {
+        } else if (!target.trackId.isNullOrBlank()) {
             rows.put(
                 JSONArray()
-                    .put(btn("✅ That's me", encodeAlertCallback("me", target)))
+                    .put(btn("✅ Mute (Me)", encodeAlertCallback("me", target)))
                     .put(btn("🙈 False alert", encodeAlertCallback("dm", target))),
             )
         }

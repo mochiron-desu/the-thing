@@ -90,6 +90,7 @@ class FaceOverlayTest {
             category = null,
             frameId = "f-right",
             trackId = "t-right",
+            canSaveTemplate = true,
         )
         val leftBox = FaceOverlayBox(
             left = 80f,
@@ -103,6 +104,7 @@ class FaceOverlayTest {
             profileId = "p-3e2961",
             name = "Anuj",
             similarity = 0.79f,
+            canSaveTemplate = false,
         )
         val ordered = FaceOverlays.orderLeftToRight(listOf(rightBox, leftBox))
         assertEquals(2, ordered.size)
@@ -115,6 +117,7 @@ class FaceOverlayTest {
         assertTrue(json.contains("\"i\":1"))
         assertTrue(json.contains("\"i\":2"))
         assertTrue(json.contains("\"fid\":\"f-right\""))
+        assertTrue(json.contains("\"cs\":true"))
         assertTrue(json.contains("\"pid\":\"p-3e2961\""))
     }
 }

@@ -27,6 +27,7 @@ internal data class FaceOverlayBox(
     val profileId: String? = null,
     val name: String? = null,
     val similarity: Float = -1f,
+    val canSaveTemplate: Boolean = false,
 ) {
     val displayLabel: String
         get() = if (index > 0) "#$index $label" else label
@@ -43,6 +44,7 @@ internal data class StreamFaceBoxDto(
     val c: String? = null,
     val s: Float = -1f,
     val body: Boolean = false,
+    val cs: Boolean = false,
 )
 
 internal data class OverlaySnapshot(
@@ -137,6 +139,7 @@ internal object FaceOverlays {
             isBodyOnly = isBodyOnly,
         )
         val fid = track.frameId ?: PendingFaceVariants.frameForTrack(track.id)
+        val canSave = !isBodyOnly && PendingFaceVariants.canSaveTemplate(fid, track.id)
         return FaceOverlayBox(
             left = rect.left,
             top = rect.top,
@@ -150,6 +153,7 @@ internal object FaceOverlays {
             profileId = track.matchedProfileId ?: if (track.owner) FaceProfileStore.OWNER_ID else null,
             name = resolvedName,
             similarity = track.bestSimilarity,
+            canSaveTemplate = canSave,
         )
     }
 
@@ -175,6 +179,7 @@ internal object FaceOverlays {
                 c = box.category,
                 s = if (box.similarity > 0f) ((box.similarity * 1000f).roundToInt() / 1000f) else -1f,
                 body = box.isBodyOnly,
+                cs = box.canSaveTemplate,
             )
         }
         return streamJson.encodeToString(dtos)

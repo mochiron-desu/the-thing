@@ -1134,6 +1134,10 @@ internal object PendingFaceVariants {
     fun get(frameId: String): FloatArray? = resolveSample(frameId, null)?.embedding
 
     @Synchronized
+    fun canSaveTemplate(frameId: String?, trackId: String?): Boolean =
+        resolveSample(frameId, trackId)?.canSaveTemplate == true
+
+    @Synchronized
     fun trackForFrame(frameId: String?): String? {
         if (frameId.isNullOrBlank()) return null
         return frames[frameId]?.trackId

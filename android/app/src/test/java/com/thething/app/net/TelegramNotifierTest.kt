@@ -87,13 +87,28 @@ class TelegramNotifierTest {
             headerTitle = "The Thing • Unknown face detected • 2 people (#1..#2)",
             workstationLine = "Workstation: LOCKED (connected)",
             slots = listOf(
-                TelegramNotifier.MutableFaceSlot(1, "f-1", "t-1", "p-1", "Anuj", FaceCategory.KNOWN, 0.78f, false, null),
-                TelegramNotifier.MutableFaceSlot(2, "f-2", "t-2", null, null, null, -1f, false, ByteArray(12)),
+                TelegramNotifier.MutableFaceSlot(1, "f-1", "t-1", "p-1", "Anuj", FaceCategory.KNOWN, 0.78f, false, true, null),
+                TelegramNotifier.MutableFaceSlot(2, "f-2", "t-2", null, null, null, -1f, false, true, ByteArray(12)),
             ),
         )
         val caption = TelegramNotifier.buildSessionCaption(session)
         assertTrue(caption.contains("Faces (left -> right):"))
         assertTrue(caption.contains("#1: 👤 Anuj [Known] (78%)"))
         assertTrue(caption.contains("#2: ❓ Unknown face"))
+        assertTrue(caption.contains("Tap a face number below to classify it"))
+
+        // Low-landmark unknown face must NOT suggest classifying
+        val lowDetailSession = TelegramNotifier.PhotoFaceSession(
+            sessionId = "slow123",
+            headerTitle = "The Thing • Snapshot",
+            workstationLine = null,
+            slots = listOf(
+                TelegramNotifier.MutableFaceSlot(1, "f-low", null, null, null, null, -1f, false, false, null),
+            ),
+        )
+        val lowCaption = TelegramNotifier.buildSessionCaption(lowDetailSession)
+        assertTrue(lowCaption.contains("too small/angled to classify"))
+        assertTrue(!lowCaption.contains("Classify Face #1 below"))
+        assertEquals("#1 🌫 Low detail", lowDetailSession.slots[0].shortButtonLabel())
     }
 }
