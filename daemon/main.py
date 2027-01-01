@@ -343,12 +343,36 @@ class TheThingDaemon:
             return
         await self._serve_client(ws)
 
+    def _build_direct_peer_sync_payload(self) -> Optional[Dict[str, Any]]:
+        """Bundle pinned TLS cert/key and lap-deck HMAC verifier for direct phone-to-LapDeck streaming."""
+        try:
+            devices = self.security_bridge._load_devices()
+            lap_secret = str(devices.get("lap-deck") or "").strip()
+            self.wifi_link._ensure_cert()
+            cert_path = self.wifi_link.tls_dir / "cert.pem"
+            key_path = self.wifi_link.tls_dir / "key.pem"
+            if not lap_secret or not cert_path.is_file() or not key_path.is_file():
+                return None
+            return {
+                "type": "direct_peer_sync",
+                "port": int(self.wifi_link.port),
+                "devices": {"lap-deck": lap_secret},
+                "cert_pem": cert_path.read_text(encoding="utf-8"),
+                "key_pem": key_path.read_text(encoding="utf-8"),
+            }
+        except Exception as exc:
+            log.warning("Could not build direct peer sync bundle: %s", exc)
+            return None
+
     async def _serve_client(self, ws: ServerConnection) -> None:
         self.clients.add(ws)
         log.info("Phone connected (%d total)", len(self.clients))
         try:
             if self.last_payload_json:
                 await ws.send(self.last_payload_json)
+            direct_sync = await asyncio.to_thread(self._build_direct_peer_sync_payload)
+            if direct_sync:
+                await ws.send(json.dumps(direct_sync))
             await ws.send(json.dumps({"type": "face_directory_pull", "ts": time.time()}))
             await self._broadcast_face_directory()
             async for raw in ws:

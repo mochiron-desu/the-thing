@@ -105,6 +105,7 @@ import com.thething.app.model.RecapInfo
 import com.thething.app.model.ThingCustomization
 import com.thething.app.model.ThingState
 import com.thething.app.net.CameraStreamFrames
+import com.thething.app.net.DirectPeerServer
 import com.thething.app.net.LatestMachineStatus
 import com.thething.app.net.PhotoRequests
 import org.json.JSONObject
@@ -134,6 +135,7 @@ fun ThingScreen(
     onPairWifi: (String) -> Unit = {},
     onUseUsb: () -> Unit = {},
     cameraSignal: JSONObject? = null,
+    directSignal: JSONObject? = null,
     onSendBytes: (ByteArray) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -155,9 +157,11 @@ fun ThingScreen(
     val handledPhoneCommands = remember { mutableSetOf<String>() }
     val prefs = remember { context.getSharedPreferences("the_thing_prefs", Context.MODE_PRIVATE) }
     var streamSession by remember { mutableStateOf<String?>(null) }
+    var directStreamSession by remember { mutableStateOf<String?>(DirectPeerServer.activeSessionId) }
     var streamEndsAt by remember { mutableStateOf(0L) }
     var streamConsentMode by remember { mutableStateOf(prefs.getString("streamConsentMode", "always") ?: "always") }
     var pendingConsent by remember { mutableStateOf<JSONObject?>(null) }
+    var pendingConsentDirect by remember { mutableStateOf(false) }
     var consentRemaining by remember { mutableIntStateOf(0) }
     val latestOnSendBytes by rememberUpdatedState(onSendBytes)
     val latestFaceSendCommand by rememberUpdatedState(onSendCommand)
@@ -206,17 +210,28 @@ fun ThingScreen(
         }
     }
     fun replyStreamConsent(sessionId: String, allow: Boolean) {
+        val isDirect = pendingConsentDirect
         pendingConsent = null
-        onSendCommand(
-            JSONObject().put("cmd", "stream_consent").put("session_id", sessionId)
-                .put("allow", allow).toString()
-        )
+        pendingConsentDirect = false
+        if (isDirect) {
+            DirectPeerServer.submitConsent(sessionId, allow)
+        } else {
+            onSendCommand(
+                JSONObject().put("cmd", "stream_consent").put("session_id", sessionId)
+                    .put("allow", allow).toString()
+            )
+        }
     }
     fun stopLocalStream() {
         val sid = streamSession
+        val directSid = directStreamSession
         CameraStreamFrames.sessionId = null
         streamSession = null
+        directStreamSession = null
         streamEndsAt = 0L
+        if (directSid != null) {
+            DirectPeerServer.stopActiveStream("stopped_local")
+        }
         if (sid != null) {
             onSendCommand(
                 JSONObject().put("cmd", "stream_stop").put("session_id", sid)
@@ -225,10 +240,40 @@ fun ThingScreen(
         }
     }
     LaunchedEffect(streamConsentMode, connection) {
+        DirectPeerServer.consentMode = streamConsentMode
         if (connection == ConnectionStatus.CONNECTED) {
             onSendCommand(
                 JSONObject().put("cmd", "stream_settings").put("consent_mode", streamConsentMode).toString()
             )
+        }
+    }
+    LaunchedEffect(streamSession) {
+        DirectPeerServer.externalStreamBusy = streamSession != null
+    }
+    LaunchedEffect(directSignal) {
+        val sig = directSignal ?: return@LaunchedEffect
+        val sid = sig.optString("session_id")
+        when (sig.optString("type")) {
+            "direct_stream_request" -> {
+                if (sid.isBlank()) return@LaunchedEffect
+                pendingConsentDirect = true
+                pendingConsent = sig
+                consentRemaining = sig.optInt("timeout_sec", 20).coerceIn(5, 60)
+            }
+            "direct_stream_start" -> {
+                if (sid.isNotBlank()) {
+                    directStreamSession = sid
+                    CameraStreamFrames.sessionId = sid
+                }
+            }
+            "direct_stream_stop" -> {
+                if (directStreamSession != null && (sid.isBlank() || sid == directStreamSession)) {
+                    directStreamSession = null
+                    if (streamSession == null) {
+                        CameraStreamFrames.sessionId = null
+                    }
+                }
+            }
         }
     }
     LaunchedEffect(cameraSignal) {
@@ -240,13 +285,14 @@ fun ThingScreen(
                 if (sid.isBlank()) return@LaunchedEffect
                 val awayArmed = signal.optBoolean("away_armed", false)
                 val allow = when {
-                    streamSession != null -> false
+                    streamSession != null || directStreamSession != null -> false
                     streamConsentMode == "never" -> false
                     awayArmed -> true
                     streamConsentMode == "always" -> true
                     else -> null
                 }
                 if (allow == null) {
+                    pendingConsentDirect = false
                     pendingConsent = signal
                     consentRemaining = signal.optInt("timeout_sec", 20).coerceIn(5, 60)
                 } else {
@@ -340,17 +386,21 @@ fun ThingScreen(
     var lastAppliedAwayVersion by remember { mutableIntStateOf(0) }
     var remoteAwayArmed by remember { mutableStateOf(state.unifiedAway?.desiredArmed == true) }
     var lastAwayGuardState by remember { mutableStateOf(customization.awayGuardEnabled) }
+    val effectiveMonitorArmed = remoteAwayArmed || (
+        customization.awayGuardEnabled && (
+            state.system.screenLocked ||
+                state.presence.state == "away" ||
+                (connection != ConnectionStatus.CONNECTED && customization.previewState == null)
+            )
+        )
+    LaunchedEffect(effectiveMonitorArmed) {
+        DirectPeerServer.awayArmed = effectiveMonitorArmed
+    }
     FacePresenceCamera(
         enabled = customization.previewState == null,
         trackingPaused = !customization.faceTrackingEnabled,
-        monitorArmed = remoteAwayArmed || (
-            customization.awayGuardEnabled && (
-                state.system.screenLocked ||
-                    state.presence.state == "away" ||
-                    (connection != ConnectionStatus.CONNECTED && customization.previewState == null)
-                )
-            ),
-        streamRequested = streamSession != null,
+        monitorArmed = effectiveMonitorArmed,
+        streamRequested = streamSession != null || directStreamSession != null,
         enrollmentDialogOpen = showFaceEnrollment,
         onEnrollmentDialogClose = { showFaceEnrollment = false },
         onFaceRecognized = { onSendCommand("""{"cmd":"face_presence","present":true}""") },
@@ -466,10 +516,13 @@ fun ThingScreen(
     LaunchedEffect(isSleeping) {
         if (isSleeping) dashProgress = 0f
     }
+    val activeStreamSession = streamSession ?: directStreamSession
     val hasActiveTrigger = (!isDisconnected && !isSleeping) ||
         (isLedAlert && ledAlertOnceWake) ||
         showCustomizer ||
         activeInspector != null ||
+        activeStreamSession != null ||
+        pendingConsent != null ||
         (dashProgress > 0.001f && !isSleeping) ||
         tapWakeActive
     val shouldDimScreen = !hasActiveTrigger
@@ -1000,7 +1053,7 @@ fun ThingScreen(
             },
     ) {
     // On-screen live camera broadcast indicator + local stop control.
-    val activeStream = streamSession
+    val activeStream = activeStreamSession
     if (activeStream != null) {
         Row(
             modifier = Modifier

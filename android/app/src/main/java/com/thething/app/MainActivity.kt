@@ -15,6 +15,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.thething.app.model.ThingCustomization
+import com.thething.app.net.DirectPeerServer
 import com.thething.app.net.TelegramNotifier
 import com.thething.app.net.ThingSocketClient
 import com.thething.app.ui.ThingScreen
@@ -58,6 +59,10 @@ class MainActivity : ComponentActivity() {
             socketClient.setWifiConfig(WifiConfig(savedHost!!, savedPort, savedFp!!, savedToken!!))
         }
 
+        socketClient.onDirectPeerSync = { msg ->
+            DirectPeerServer.applySyncPayload(applicationContext, msg)
+        }
+        DirectPeerServer.start(applicationContext)
         socketClient.start()
         TelegramNotifier.startCommandPolling(this)
 
@@ -65,6 +70,7 @@ class MainActivity : ComponentActivity() {
             val state by socketClient.state.collectAsState()
             val connection by socketClient.connection.collectAsState()
             val cameraSignal by socketClient.cameraSignal.collectAsState()
+            val directSignal by DirectPeerServer.signals.collectAsState()
             var customization by remember { mutableStateOf(initialCustom) }
             var sleepDimmed by remember { mutableStateOf(false) }
             var wifiPaired by remember { mutableStateOf(hasWifi) }
@@ -112,7 +118,14 @@ class MainActivity : ComponentActivity() {
                 },
                 onSendCommand = { json -> socketClient.sendJson(json) },
                 cameraSignal = cameraSignal,
-                onSendBytes = { frame -> socketClient.sendBytes(frame) },
+                directSignal = directSignal,
+                onSendBytes = { frame ->
+                    if (DirectPeerServer.isStreaming) {
+                        DirectPeerServer.pushFrame(frame)
+                    } else {
+                        socketClient.sendBytes(frame)
+                    }
+                },
                 wifiStatus = wifiStatus,
                 wifiPaired = wifiPaired,
                 onPairWifi = { link ->

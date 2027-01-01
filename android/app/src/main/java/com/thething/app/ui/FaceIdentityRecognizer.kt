@@ -1261,7 +1261,23 @@ internal object RecentFaceSightings {
 
     private val entries = LinkedHashMap<String, Entry>()
     private var versionCounter = 0L
+    private val listeners = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
     @Volatile var onChanged: (() -> Unit)? = null
+
+    fun addListener(listener: () -> Unit) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: () -> Unit) {
+        listeners.remove(listener)
+    }
+
+    private fun notifyChanged() {
+        onChanged?.invoke()
+        for (l in listeners) {
+            runCatching { l.invoke() }
+        }
+    }
 
     @Synchronized
     fun version(): Long = versionCounter
@@ -1327,7 +1343,7 @@ internal object RecentFaceSightings {
         }
         if (significantChange) {
             versionCounter++
-            onChanged?.invoke()
+            notifyChanged()
         }
         return significantChange
     }
@@ -1347,7 +1363,7 @@ internal object RecentFaceSightings {
         }
         if (changed) {
             versionCounter++
-            onChanged?.invoke()
+            notifyChanged()
         }
     }
 
@@ -1360,7 +1376,7 @@ internal object RecentFaceSightings {
             }
         }
         versionCounter++
-        onChanged?.invoke()
+        notifyChanged()
     }
 
     @Synchronized
@@ -1373,7 +1389,7 @@ internal object RecentFaceSightings {
             }
         }
         versionCounter++
-        onChanged?.invoke()
+        notifyChanged()
     }
 
     @Synchronized
@@ -1386,7 +1402,7 @@ internal object RecentFaceSightings {
             }
         }
         versionCounter++
-        onChanged?.invoke()
+        notifyChanged()
     }
 
     @Synchronized

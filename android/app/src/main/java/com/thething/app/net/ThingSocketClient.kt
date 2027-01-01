@@ -76,6 +76,8 @@ class ThingSocketClient(
     private val _cameraSignal = MutableStateFlow<JSONObject?>(null)
     val cameraSignal: StateFlow<JSONObject?> = _cameraSignal.asStateFlow()
 
+    @Volatile var onDirectPeerSync: ((JSONObject) -> Unit)? = null
+
     private var socket: WebSocket? = null
     private var connectJob: Job? = null
     @Volatile private var wifi: WifiConfig? = null
@@ -291,6 +293,13 @@ class ThingSocketClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 try {
+                    if (text.contains("direct_peer_sync")) {
+                        val syncObj = runCatching { JSONObject(text) }.getOrNull()
+                        if (syncObj?.optString("type") == "direct_peer_sync") {
+                            runCatching { onDirectPeerSync?.invoke(syncObj) }
+                            return
+                        }
+                    }
                     if (
                         text.contains("camera_stream_") ||
                         text.contains("stream_error") ||
